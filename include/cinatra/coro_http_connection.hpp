@@ -33,6 +33,9 @@
 #include "ylt/coro_io/coro_io.hpp"
 #if defined(CINATRA_ENABLE_SSL) && defined(CINATRA_OPENSSL_SOCKET_BIO)
 #include "socket_tls_stream.hpp"
+#ifdef CINATRA_PICOTLS_TLS
+#include "picotls_socket_stream.hpp"
+#endif
 #endif
 
 namespace cinatra {
@@ -82,6 +85,10 @@ class coro_http_connection
     if (fs::exists(key_file, ec)) {
       context->use_private_key_file(key_file, asio::ssl::context::pem);
     }
+#ifdef CINATRA_PICOTLS_TLS
+    detail::picotls_socket_stream::attach_context(context->native_handle(),
+                                                  cert_file.c_str());
+#endif
     return context;
   }
 
@@ -1308,7 +1315,11 @@ class coro_http_connection
 #ifdef CINATRA_ENABLE_SSL
   std::shared_ptr<asio::ssl::context> ssl_ctx_;
 #ifdef CINATRA_OPENSSL_SOCKET_BIO
+#ifdef CINATRA_PICOTLS_TLS
+  using server_tls_stream = detail::picotls_socket_stream;
+#else
   using server_tls_stream = detail::socket_tls_stream;
+#endif
 #else
   using server_tls_stream = asio::ssl::stream<asio::ip::tcp::socket &>;
 #endif
