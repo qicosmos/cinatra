@@ -26,7 +26,8 @@ set_target_properties(httparena_server PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CM
 target_compile_features(httparena_server PRIVATE cxx_std_20)
 target_compile_definitions(httparena_server PRIVATE
     ASIO_STANDALONE ASYNC_SIMPLE_HAS_NOT_AIO
-    CINATRA_ENABLE_SSL CINATRA_ENABLE_GZIP)
+    CINATRA_ENABLE_SSL CINATRA_ENABLE_GZIP
+    CINATRA_MAX_HTTP_HEADER_FIELD_SIZE=16)
 if(HTTPARENA_TLS_BUFFERING OR CINATRA_TLS_BUFFERING)
     target_compile_definitions(httparena_server PRIVATE CINATRA_TLS_BUFFERING)
 endif()

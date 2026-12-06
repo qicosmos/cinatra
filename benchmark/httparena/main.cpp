@@ -183,6 +183,7 @@ void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
       "/delay/:ms",
       [](coro_http_request &request,
          coro_http_response &response) -> Lazy<void> {
+        request.get_conn()->set_multi_buf(false);
         const auto ms = number(request.params_.at("ms"));
         if (ms > 0) {
           const auto duration = std::chrono::milliseconds(ms);
