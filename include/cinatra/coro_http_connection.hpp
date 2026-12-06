@@ -297,8 +297,8 @@ class coro_http_connection
           std::string method_str{parser_.method()};
           std::string url_path = method_str;
           url_path.append(" ").append(parser_.url());
-          std::tie(is_exist, handler, request_.params_) =
-              router_.get_router_tree()->get(url_path, method_str);
+          is_exist = router_.get_router_tree()->get(url_path, method_str,
+                                                    request_.params_, handler);
           if (is_exist) {
             if (handler) {
               (handler)(request_, response_);
@@ -312,8 +312,8 @@ class coro_http_connection
                 coro_http_request & req, coro_http_response & resp)>
                 coro_handler;
 
-            std::tie(is_coro_exist, coro_handler, request_.params_) =
-                router_.get_coro_router_tree()->get_coro(url_path, method_str);
+            is_coro_exist = router_.get_coro_router_tree()->get_coro(
+                url_path, method_str, request_.params_, coro_handler);
 
             if (is_coro_exist) {
               if (coro_handler) {

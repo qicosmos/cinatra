@@ -390,6 +390,85 @@ class radix_tree {
     return coro_result{true, root->get_coro_handler(method), params};
   }
 
+  // In-place variants: clear and refill the caller's map instead of building
+  // and moving a fresh unordered_map on every request.
+  bool get(
+      const std::string &path, const std::string &method,
+      std::unordered_map<std::string, std::string> &params,
+      std::function<void(coro_http_request &req, coro_http_response &resp)>
+          &handler) {
+    params.clear();
+    auto root = this->root;
+
+    int i = 0, n = path.size(), p;
+
+    while (i < n) {
+      if (root->indices.empty())
+        return false;
+
+      if (root->indices[0] == type_colon) {
+        root = root->children[0];
+
+        p = find_pos(path, type_slash, i);
+        params.insert_or_assign(root->path, path.substr(i, p - i));
+        i = p;
+      }
+      else if (root->indices[0] == type_asterisk) {
+        root = root->children[0];
+        params.insert_or_assign(root->path, path.substr(i));
+        break;
+      }
+      else {
+        root = root->get_child(path[i]);
+        if (!root || path.substr(i, root->path.size()) != root->path)
+          return false;
+        i += root->path.size();
+      }
+    }
+
+    handler = root->get_handler(method);
+    return true;
+  }
+
+  bool get_coro(
+      const std::string &path, const std::string &method,
+      std::unordered_map<std::string, std::string> &params,
+      std::function<async_simple::coro::Lazy<void>(coro_http_request &req,
+                                                   coro_http_response &resp)>
+          &coro_handler) {
+    params.clear();
+    auto root = this->root;
+
+    int i = 0, n = path.size(), p;
+
+    while (i < n) {
+      if (root->indices.empty())
+        return false;
+
+      if (root->indices[0] == type_colon) {
+        root = root->children[0];
+
+        p = find_pos(path, type_slash, i);
+        params.insert_or_assign(root->path, path.substr(i, p - i));
+        i = p;
+      }
+      else if (root->indices[0] == type_asterisk) {
+        root = root->children[0];
+        params.insert_or_assign(root->path, path.substr(i));
+        break;
+      }
+      else {
+        root = root->get_child(path[i]);
+        if (!root || path.substr(i, root->path.size()) != root->path)
+          return false;
+        i += root->path.size();
+      }
+    }
+
+    coro_handler = root->get_coro_handler(method);
+    return true;
+  }
+
  private:
   int find_pos(const std::string &str, char target, int start) {
     auto i = str.find(target, start);
