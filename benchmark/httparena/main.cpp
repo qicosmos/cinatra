@@ -123,7 +123,9 @@ class delay_timer {
     armed_ = true;
     armed_at_ = earliest;
     timer_.expires_at(earliest);
-    timer_.async_wait([this](const std::error_code &ec) { on_wait(ec); });
+    timer_.async_wait([this](const std::error_code &ec) {
+      on_wait(ec);
+    });
   }
 
   void on_wait(const std::error_code &ec) {

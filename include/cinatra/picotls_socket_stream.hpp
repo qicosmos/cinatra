@@ -1,9 +1,8 @@
 #pragma once
 
 #include <picotls.h>
-#include <picotls/openssl.h>
 #include <picotls/fusion.h>
-#include <vector>
+#include <picotls/openssl.h>
 #include <sys/socket.h>
 
 #include <algorithm>
@@ -20,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <system_error>
+#include <vector>
 
 namespace cinatra::detail {
 
@@ -265,7 +265,8 @@ class picotls_socket_stream {
       const bool initial = state == phase::start;
       if (initial) {
         state = phase::running;
-        static const bool inline_io = std::getenv("CINATRA_DIAG_INLINE_TLS") != nullptr;
+        static const bool inline_io =
+            std::getenv("CINATRA_DIAG_INLINE_TLS") != nullptr;
         const auto executor = stream.get_executor();
         const auto *context_executor =
             executor.template target<asio::io_context::executor_type>();

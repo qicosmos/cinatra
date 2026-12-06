@@ -392,11 +392,10 @@ class radix_tree {
 
   // In-place variants: clear and refill the caller's map instead of building
   // and moving a fresh unordered_map on every request.
-  bool get(
-      const std::string &path, const std::string &method,
-      std::unordered_map<std::string, std::string> &params,
-      std::function<void(coro_http_request &req, coro_http_response &resp)>
-          &handler) {
+  bool get(const std::string &path, const std::string &method,
+           std::unordered_map<std::string, std::string> &params,
+           std::function<void(coro_http_request &req, coro_http_response &resp)>
+               &handler) {
     params.clear();
     auto root = this->root;
 
@@ -433,9 +432,8 @@ class radix_tree {
   bool get_coro(
       const std::string &path, const std::string &method,
       std::unordered_map<std::string, std::string> &params,
-      std::function<async_simple::coro::Lazy<void>(coro_http_request &req,
-                                                   coro_http_response &resp)>
-          &coro_handler) {
+      std::function<async_simple::coro::Lazy<void>(
+          coro_http_request &req, coro_http_response &resp)> &coro_handler) {
     params.clear();
     auto root = this->root;
 
