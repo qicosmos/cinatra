@@ -112,6 +112,17 @@ struct radix_tree_node {
     }
     return low;
   }
+
+ private:
+  friend class radix_tree;
+
+  radix_tree_node *get_child_ptr(char index) {
+    const auto i = static_cast<size_t>(get_index_position(index));
+    if (i == indices.size() || indices[i] != index) {
+      return nullptr;
+    }
+    return children[i].get();
+  }
 };
 
 class radix_tree {
@@ -324,9 +335,10 @@ class radix_tree {
     return code;
   }
 
+  // The tree owns the nodes for the duration of each synchronous lookup.
   parse_result get(const std::string &path, const std::string &method) {
     std::unordered_map<std::string, std::string> params;
-    auto root = this->root;
+    auto *root = this->root.get();
 
     int i = 0, n = path.size(), p;
 
@@ -335,19 +347,19 @@ class radix_tree {
         return parse_result();
 
       if (root->indices[0] == type_colon) {
-        root = root->children[0];
+        root = root->children[0].get();
 
         p = find_pos(path, type_slash, i);
         params[root->path] = path.substr(i, p - i);
         i = p;
       }
       else if (root->indices[0] == type_asterisk) {
-        root = root->children[0];
+        root = root->children[0].get();
         params[root->path] = path.substr(i);
         break;
       }
       else {
-        root = root->get_child(path[i]);
+        root = root->get_child_ptr(path[i]);
         if (!root || path.substr(i, root->path.size()) != root->path)
           return parse_result();
         i += root->path.size();
@@ -359,7 +371,7 @@ class radix_tree {
 
   coro_result get_coro(const std::string &path, const std::string &method) {
     std::unordered_map<std::string, std::string> params;
-    auto root = this->root;
+    auto *root = this->root.get();
 
     int i = 0, n = path.size(), p;
 
@@ -368,19 +380,19 @@ class radix_tree {
         return coro_result();
 
       if (root->indices[0] == type_colon) {
-        root = root->children[0];
+        root = root->children[0].get();
 
         p = find_pos(path, type_slash, i);
         params[root->path] = path.substr(i, p - i);
         i = p;
       }
       else if (root->indices[0] == type_asterisk) {
-        root = root->children[0];
+        root = root->children[0].get();
         params[root->path] = path.substr(i);
         break;
       }
       else {
-        root = root->get_child(path[i]);
+        root = root->get_child_ptr(path[i]);
         if (!root || path.substr(i, root->path.size()) != root->path)
           return coro_result();
         i += root->path.size();
@@ -397,7 +409,7 @@ class radix_tree {
            std::function<void(coro_http_request &req, coro_http_response &resp)>
                &handler) {
     params.clear();
-    auto root = this->root;
+    auto *root = this->root.get();
 
     int i = 0, n = path.size(), p;
 
@@ -406,19 +418,19 @@ class radix_tree {
         return false;
 
       if (root->indices[0] == type_colon) {
-        root = root->children[0];
+        root = root->children[0].get();
 
         p = find_pos(path, type_slash, i);
         params.insert_or_assign(root->path, path.substr(i, p - i));
         i = p;
       }
       else if (root->indices[0] == type_asterisk) {
-        root = root->children[0];
+        root = root->children[0].get();
         params.insert_or_assign(root->path, path.substr(i));
         break;
       }
       else {
-        root = root->get_child(path[i]);
+        root = root->get_child_ptr(path[i]);
         if (!root || path.substr(i, root->path.size()) != root->path)
           return false;
         i += root->path.size();
@@ -435,7 +447,7 @@ class radix_tree {
       std::function<async_simple::coro::Lazy<void>(
           coro_http_request &req, coro_http_response &resp)> &coro_handler) {
     params.clear();
-    auto root = this->root;
+    auto *root = this->root.get();
 
     int i = 0, n = path.size(), p;
 
@@ -444,19 +456,19 @@ class radix_tree {
         return false;
 
       if (root->indices[0] == type_colon) {
-        root = root->children[0];
+        root = root->children[0].get();
 
         p = find_pos(path, type_slash, i);
         params.insert_or_assign(root->path, path.substr(i, p - i));
         i = p;
       }
       else if (root->indices[0] == type_asterisk) {
-        root = root->children[0];
+        root = root->children[0].get();
         params.insert_or_assign(root->path, path.substr(i));
         break;
       }
       else {
-        root = root->get_child(path[i]);
+        root = root->get_child_ptr(path[i]);
         if (!root || path.substr(i, root->path.size()) != root->path)
           return false;
         i += root->path.size();
