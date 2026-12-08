@@ -53,8 +53,8 @@ struct radix_tree_node {
   ~radix_tree_node() {}
 
   std::function<void(coro_http_request &req, coro_http_response &resp)>
-  get_handler(const std::string &method) {
-    if (handler.method == method) {
+  get_handler(std::string_view method) {
+    if (std::string_view(handler.method) == method) {
       return handler.handler;
     }
 
@@ -63,8 +63,8 @@ struct radix_tree_node {
 
   std::function<async_simple::coro::Lazy<void>(coro_http_request &req,
                                                coro_http_response &resp)>
-  get_coro_handler(const std::string &method) {
-    if (coro_handler.method == method) {
+  get_coro_handler(std::string_view method) {
+    if (std::string_view(coro_handler.method) == method) {
       return coro_handler.coro_handler;
     }
     return nullptr;
@@ -336,7 +336,8 @@ class radix_tree {
   }
 
   // The tree owns the nodes for the duration of each synchronous lookup.
-  parse_result get(const std::string &path, const std::string &method) {
+  // The key and method are borrowed, so callers avoid building temporaries.
+  parse_result get(std::string_view path, std::string_view method) {
     std::unordered_map<std::string, std::string> params;
     auto *root = this->root.get();
 
@@ -369,7 +370,7 @@ class radix_tree {
     return parse_result{true, root->get_handler(method), params};
   }
 
-  coro_result get_coro(const std::string &path, const std::string &method) {
+  coro_result get_coro(std::string_view path, std::string_view method) {
     std::unordered_map<std::string, std::string> params;
     auto *root = this->root.get();
 
@@ -404,7 +405,7 @@ class radix_tree {
 
   // In-place variants: clear and refill the caller's map instead of building
   // and moving a fresh unordered_map on every request.
-  bool get(const std::string &path, const std::string &method,
+  bool get(std::string_view path, std::string_view method,
            std::unordered_map<std::string, std::string> &params,
            std::function<void(coro_http_request &req, coro_http_response &resp)>
                &handler) {
@@ -442,7 +443,7 @@ class radix_tree {
   }
 
   bool get_coro(
-      const std::string &path, const std::string &method,
+      std::string_view path, std::string_view method,
       std::unordered_map<std::string, std::string> &params,
       std::function<async_simple::coro::Lazy<void>(
           coro_http_request &req, coro_http_response &resp)> &coro_handler) {
@@ -480,9 +481,10 @@ class radix_tree {
   }
 
  private:
-  int find_pos(const std::string &str, char target, int start) {
+  int find_pos(std::string_view str, char target, int start) {
     auto i = str.find(target, start);
-    return i == -1 ? str.size() : i;
+    return i == std::string_view::npos ? static_cast<int>(str.size())
+                                       : static_cast<int>(i);
   }
 
   std::shared_ptr<radix_tree_node> root;
