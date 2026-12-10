@@ -8,6 +8,7 @@ option(HTTPARENA_FILE_IO_URING "Use native io_uring for benchmark file reads on 
 option(HTTPARENA_LIBDEFLATE "Use libdeflate for buffered small gzip responses" ${HTTPARENA_FILE_IO_URING})
 option(HTTPARENA_TLS_BUFFERING "Use a record-sized TLS request read window and prefetched-body view" ${HTTPARENA_FILE_IO_URING})
 option(HTTPARENA_OPENSSL_SOCKET_BIO "Use a Linux socket BIO for the benchmark TLS listener" OFF)
+option(HTTPARENA_PICOTLS_TLS "Use the picotls TLS 1.3 transport for the benchmark TLS listener" OFF)
 
 get_filename_component(CINATRA_DEFAULT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(CINATRA_SOURCE_DIR "${CINATRA_DEFAULT_SOURCE_DIR}" CACHE PATH "cinatra checkout, including its iguana submodule")
@@ -26,7 +27,8 @@ set_target_properties(httparena_server PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CM
 target_compile_features(httparena_server PRIVATE cxx_std_20)
 target_compile_definitions(httparena_server PRIVATE
     ASIO_STANDALONE ASYNC_SIMPLE_HAS_NOT_AIO
-    CINATRA_ENABLE_SSL CINATRA_ENABLE_GZIP)
+    CINATRA_ENABLE_SSL CINATRA_ENABLE_GZIP
+    CINATRA_MAX_HTTP_HEADER_FIELD_SIZE=16)
 if(HTTPARENA_TLS_BUFFERING OR CINATRA_TLS_BUFFERING)
     target_compile_definitions(httparena_server PRIVATE CINATRA_TLS_BUFFERING)
 endif()
@@ -35,6 +37,44 @@ if(HTTPARENA_OPENSSL_SOCKET_BIO)
         message(FATAL_ERROR "HTTPARENA_OPENSSL_SOCKET_BIO requires Linux and OpenSSL 3.0 or later")
     endif()
     target_compile_definitions(httparena_server PRIVATE CINATRA_OPENSSL_SOCKET_BIO)
+endif()
+if(HTTPARENA_PICOTLS_TLS)
+    if(NOT HTTPARENA_OPENSSL_SOCKET_BIO)
+        message(FATAL_ERROR "HTTPARENA_PICOTLS_TLS requires HTTPARENA_OPENSSL_SOCKET_BIO")
+    endif()
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        message(FATAL_ERROR "HTTPARENA_PICOTLS_TLS currently requires x86-64")
+    endif()
+    set(PICOTLS_SOURCE_DIR "" CACHE PATH "Optional local picotls checkout override")
+    if(NOT PICOTLS_SOURCE_DIR)
+        include(FetchContent)
+        FetchContent_Declare(httparena_picotls
+            URL https://codeload.github.com/h2o/picotls/tar.gz/e999a3d9980843905b6c3b0f519c8a59fa45efdb
+            URL_HASH SHA256=c32fee80bc4bd7b742d8e5bc016793e73f97064b63c6c2f187b2af0e6de9d193)
+        FetchContent_GetProperties(httparena_picotls)
+        if(NOT httparena_picotls_POPULATED)
+            FetchContent_Populate(httparena_picotls)
+        endif()
+        set(PICOTLS_SOURCE_DIR "${httparena_picotls_SOURCE_DIR}")
+    endif()
+    if(NOT EXISTS "${PICOTLS_SOURCE_DIR}/lib/fusion.c")
+        message(FATAL_ERROR "Set PICOTLS_SOURCE_DIR to a picotls checkout with fusion")
+    endif()
+    add_library(httparena_picotls STATIC
+        "${PICOTLS_SOURCE_DIR}/lib/hpke.c"
+        "${PICOTLS_SOURCE_DIR}/lib/pembase64.c"
+        "${PICOTLS_SOURCE_DIR}/lib/picotls.c"
+        "${PICOTLS_SOURCE_DIR}/lib/openssl.c"
+        "${PICOTLS_SOURCE_DIR}/lib/fusion.c")
+    target_include_directories(httparena_picotls PUBLIC
+        "${PICOTLS_SOURCE_DIR}/include"
+        "${PICOTLS_SOURCE_DIR}/deps/klib")
+    target_compile_definitions(httparena_picotls PRIVATE PTLS_HAVE_FUSION=1)
+    set_source_files_properties("${PICOTLS_SOURCE_DIR}/lib/fusion.c"
+        PROPERTIES COMPILE_OPTIONS "-mavx2;-maes;-mpclmul;-mvaes;-mvpclmulqdq")
+    target_link_libraries(httparena_picotls PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(httparena_server PRIVATE CINATRA_PICOTLS_TLS)
+    target_link_libraries(httparena_server PRIVATE httparena_picotls)
 endif()
 target_include_directories(httparena_server PRIVATE
     "${CINATRA_SOURCE_DIR}/include"

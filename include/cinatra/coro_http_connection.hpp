@@ -5,6 +5,7 @@
 #include <array>
 #include <asio/buffer.hpp>
 #include <iterator>
+#include <memory>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -32,6 +33,9 @@
 #include "ylt/coro_io/coro_io.hpp"
 #if defined(CINATRA_ENABLE_SSL) && defined(CINATRA_OPENSSL_SOCKET_BIO)
 #include "socket_tls_stream.hpp"
+#ifdef CINATRA_PICOTLS_TLS
+#include "picotls_socket_stream.hpp"
+#endif
 #endif
 
 namespace cinatra {
@@ -81,6 +85,10 @@ class coro_http_connection
     if (fs::exists(key_file, ec)) {
       context->use_private_key_file(key_file, asio::ssl::context::pem);
     }
+#ifdef CINATRA_PICOTLS_TLS
+    detail::picotls_socket_stream::attach_context(context->native_handle(),
+                                                  cert_file.c_str());
+#endif
     return context;
   }
 
@@ -289,8 +297,8 @@ class coro_http_connection
           std::string method_str{parser_.method()};
           std::string url_path = method_str;
           url_path.append(" ").append(parser_.url());
-          std::tie(is_exist, handler, request_.params_) =
-              router_.get_router_tree()->get(url_path, method_str);
+          is_exist = router_.get_router_tree()->get(url_path, method_str,
+                                                    request_.params_, handler);
           if (is_exist) {
             if (handler) {
               (handler)(request_, response_);
@@ -304,8 +312,8 @@ class coro_http_connection
                 coro_http_request & req, coro_http_response & resp)>
                 coro_handler;
 
-            std::tie(is_coro_exist, coro_handler, request_.params_) =
-                router_.get_coro_router_tree()->get_coro(url_path, method_str);
+            is_coro_exist = router_.get_coro_router_tree()->get_coro(
+                url_path, method_str, request_.params_, coro_handler);
 
             if (is_coro_exist) {
               if (coro_handler) {
@@ -387,75 +395,8 @@ class coro_http_connection
             co_await reply();
             head_buf_.consume(head_buf_.size());
           }
-          else {
-            resp_str_.reserve(512);
-            response_.build_resp_str(resp_str_);
-
-            while (true) {
-              size_t left_size = head_buf_.size();
-              auto next_data_ptr =
-                  asio::buffer_cast<const char *>(head_buf_.data());
-              std::string_view left_content{next_data_ptr, left_size};
-              size_t pos = left_content.find(TWO_CRCF);
-              if (pos == std::string_view::npos) {
-                // Keep an incomplete next request for the next read.
-                break;
-              }
-              if (pos + TWO_CRCF.length() > max_http_header_size_) {
-                coro_http_response rejected(this);
-                rejected.need_date_head(response_.need_date());
-                rejected.need_server_head(response_.need_server());
-                rejected.set_status_and_content(
-                    status_type::request_header_fields_too_large,
-                    "request header too large");
-                rejected.build_resp_str(resp_str_);
-                head_buf_.consume(head_buf_.size());
-                keep_alive_ = false;
-                break;
-              }
-              http_parser parser;
-              int head_len = parser.parse_request(next_data_ptr, left_size, 0);
-              if (head_len <= 0) {
-                CINATRA_LOG_ERROR << "parse http header error";
-                response_.set_status_and_content(status_type::bad_request,
-                                                 "invalid http protocol");
-                co_await reply();
-                close();
-                break;
-              }
-
-              head_buf_.consume(pos + TWO_CRCF.length());
-
-              std::string_view next_key = {
-                  parser.method().data(),
-                  parser.method().length() + 1 + parser.url().length()};
-
-              coro_http_request req(parser, this);
-              coro_http_response resp(this);
-              resp.need_date_head(response_.need_date());
-              resp.need_server_head(response_.need_server());
-              if (auto handler = router_.get_handler(next_key); handler) {
-                router_.route(handler, req, resp, key);
-              }
-              else {
-                if (auto coro_handler = router_.get_coro_handler(next_key);
-                    coro_handler) {
-                  co_await router_.route_coro(coro_handler, req, resp, key);
-                }
-                else {
-                  resp.set_status(status_type::not_found);
-                }
-              }
-
-              resp.build_resp_str(resp_str_);
-            }
-
-            auto [write_ec, _] = co_await async_write(asio::buffer(resp_str_));
-            if (write_ec) {
-              CINATRA_LOG_ERROR << "async_write error: " << write_ec.message();
-              close();
-              co_return;
-            }
+          else if (!co_await reply_pipelined()) {
+            co_return;
           }
         }
         else {
@@ -662,9 +603,10 @@ class coro_http_connection
   }
 
   async_simple::coro::Lazy<chunked_result> read_chunked() {
+    auto &chunked_buf = get_chunked_buffer();
     if (head_buf_.size() > 0) {
       const char *data_ptr = asio::buffer_cast<const char *>(head_buf_.data());
-      chunked_buf_.sputn(data_ptr, head_buf_.size());
+      chunked_buf.sputn(data_ptr, head_buf_.size());
       head_buf_.consume(head_buf_.size());
     }
 
@@ -672,13 +614,13 @@ class coro_http_connection
     std::error_code ec{};
     size_t size = 0;
 
-    auto buffered = asio::buffer_cast<const char *>(chunked_buf_.data());
-    auto line_end = std::string_view(buffered, chunked_buf_.size()).find(CRCF);
+    auto buffered = asio::buffer_cast<const char *>(chunked_buf.data());
+    auto line_end = std::string_view(buffered, chunked_buf.size()).find(CRCF);
     if (line_end != std::string_view::npos) {
       size = line_end + CRCF.size();
     }
     else {
-      std::tie(ec, size) = co_await async_read_until(chunked_buf_, CRCF);
+      std::tie(ec, size) = co_await async_read_until(chunked_buf, CRCF);
     }
     if (ec) {
       result.ec = ec;
@@ -686,9 +628,9 @@ class coro_http_connection
       co_return result;
     }
 
-    size_t buf_size = chunked_buf_.size();
+    size_t buf_size = chunked_buf.size();
     size_t additional_size = buf_size - size;
-    const char *data_ptr = asio::buffer_cast<const char *>(chunked_buf_.data());
+    const char *data_ptr = asio::buffer_cast<const char *>(chunked_buf.data());
     std::string_view size_str(data_ptr, size - CRCF.size());
     size_t chunk_size;
     auto [ptr, err] = std::from_chars(
@@ -699,12 +641,12 @@ class coro_http_connection
       co_return result;
     }
 
-    chunked_buf_.consume(size);
+    chunked_buf.consume(size);
 
     if (additional_size < size_t(chunk_size + 2)) {
       // not a complete chunk, read left chunk data.
       size_t size_to_read = chunk_size + 2 - additional_size;
-      if (std::tie(ec, size) = co_await async_read(chunked_buf_, size_to_read);
+      if (std::tie(ec, size) = co_await async_read(chunked_buf, size_to_read);
           ec) {
         result.ec = ec;
         close();
@@ -714,14 +656,14 @@ class coro_http_connection
 
     if (chunk_size == 0) {
       // all finished, no more data
-      chunked_buf_.consume(chunked_buf_.size());
+      chunked_buf.consume(chunked_buf.size());
       result.eof = true;
       co_return result;
     }
 
-    data_ptr = asio::buffer_cast<const char *>(chunked_buf_.data());
+    data_ptr = asio::buffer_cast<const char *>(chunked_buf.data());
     result.data = std::string_view{data_ptr, (size_t)chunk_size};
-    chunked_buf_.consume(chunk_size + CRCF.size());
+    chunked_buf.consume(chunk_size + CRCF.size());
 
     co_return result;
   }
@@ -1260,6 +1202,85 @@ class coro_http_connection
 
  private:
   friend class multipart_reader_t<coro_http_connection>;
+
+  async_simple::coro::Lazy<bool> reply_pipelined() {
+    resp_str_.reserve(512);
+    response_.build_resp_str(resp_str_);
+
+    while (true) {
+      size_t left_size = head_buf_.size();
+      auto next_data_ptr = asio::buffer_cast<const char *>(head_buf_.data());
+      std::string_view left_content{next_data_ptr, left_size};
+      size_t pos = left_content.find(TWO_CRCF);
+      if (pos == std::string_view::npos) {
+        // Keep an incomplete next request for the next read.
+        break;
+      }
+      if (pos + TWO_CRCF.length() > max_http_header_size_) {
+        coro_http_response rejected(this);
+        rejected.need_date_head(response_.need_date());
+        rejected.need_server_head(response_.need_server());
+        rejected.set_status_and_content(
+            status_type::request_header_fields_too_large,
+            "request header too large");
+        rejected.build_resp_str(resp_str_);
+        head_buf_.consume(head_buf_.size());
+        keep_alive_ = false;
+        break;
+      }
+      http_parser parser;
+      int head_len = parser.parse_request(next_data_ptr, left_size, 0);
+      if (head_len <= 0) {
+        CINATRA_LOG_ERROR << "parse http header error";
+        response_.set_status_and_content(status_type::bad_request,
+                                         "invalid http protocol");
+        co_await reply();
+        close();
+        break;
+      }
+
+      head_buf_.consume(pos + TWO_CRCF.length());
+
+      std::string_view next_key = {
+          parser.method().data(),
+          parser.method().length() + 1 + parser.url().length()};
+
+      coro_http_request req(parser, this);
+      coro_http_response resp(this);
+      resp.need_date_head(response_.need_date());
+      resp.need_server_head(response_.need_server());
+      if (auto handler = router_.get_handler(next_key); handler) {
+        router_.route(handler, req, resp, next_key);
+      }
+      else {
+        if (auto coro_handler = router_.get_coro_handler(next_key);
+            coro_handler) {
+          co_await router_.route_coro(coro_handler, req, resp, next_key);
+        }
+        else {
+          resp.set_status(status_type::not_found);
+        }
+      }
+
+      resp.build_resp_str(resp_str_);
+    }
+
+    auto [write_ec, _] = co_await async_write(asio::buffer(resp_str_));
+    if (write_ec) {
+      CINATRA_LOG_ERROR << "async_write error: " << write_ec.message();
+      close();
+      co_return false;
+    }
+    co_return true;
+  }
+
+  asio::streambuf &get_chunked_buffer() {
+    if (!chunked_buf_) {
+      chunked_buf_ = std::make_unique<asio::streambuf>();
+    }
+    return *chunked_buf_;
+  }
+
   coro_io::ExecutorWrapper<> *executor_;
   asio::ip::tcp::socket socket_;
   coro_http_router &router_;
@@ -1267,7 +1288,7 @@ class coro_http_connection
   // The header matcher enforces the limit independently of read capacity.
   asio::streambuf head_buf_;
   std::string body_;
-  asio::streambuf chunked_buf_;
+  std::unique_ptr<asio::streambuf> chunked_buf_;
   http_parser parser_;
   bool keep_alive_;
   coro_http_request request_;
@@ -1294,7 +1315,11 @@ class coro_http_connection
 #ifdef CINATRA_ENABLE_SSL
   std::shared_ptr<asio::ssl::context> ssl_ctx_;
 #ifdef CINATRA_OPENSSL_SOCKET_BIO
+#ifdef CINATRA_PICOTLS_TLS
+  using server_tls_stream = detail::picotls_socket_stream;
+#else
   using server_tls_stream = detail::socket_tls_stream;
+#endif
 #else
   using server_tls_stream = asio::ssl::stream<asio::ip::tcp::socket &>;
 #endif
