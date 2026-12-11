@@ -341,7 +341,10 @@ void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
         }
         request.get_conn()->set_websocket_auto_flush(false);
         while (true) {
-          auto message = co_await request.get_conn()->read_websocket();
+          websocket_result message{};
+          if (!request.get_conn()->try_read_websocket(message)) {
+            message = co_await request.get_conn()->read_websocket();
+          }
           if (message.ec || message.type == ws_frame_type::WS_CLOSE_FRAME) {
             co_return;
           }
@@ -350,9 +353,11 @@ void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
             const auto op = message.type == ws_frame_type::WS_BINARY_FRAME
                                 ? opcode::binary
                                 : opcode::text;
-            if (co_await request.get_conn()->write_websocket(message.data,
-                                                             op)) {
-              co_return;
+            if (!request.get_conn()->try_write_websocket(message.data, op)) {
+              if (co_await request.get_conn()->write_websocket(message.data,
+                                                               op)) {
+                co_return;
+              }
             }
           }
         }

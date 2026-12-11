@@ -682,6 +682,36 @@ class coro_http_connection
     co_return ec;
   }
 
+  // Non-suspending buffered write. Returns false when the caller must await
+  // write_websocket() instead: compression is negotiated, the frame is a
+  // control or fragmented frame, auto-flush is on, or the frame would overflow
+  // the bounded write buffer.
+  bool try_write_websocket(std::string_view msg, opcode op = opcode::text,
+                           bool eof = true) {
+#ifdef CINATRA_ENABLE_GZIP
+    if (is_client_ws_compressed_) {
+      return false;
+    }
+#endif
+    if (ws_auto_flush_ || !eof || static_cast<uint8_t>(op) >= 0x8) {
+      return false;
+    }
+    auto header = ws_.encode_ws_header(msg.size(), op, eof, false, false);
+    auto frame_size = header.size() + msg.size();
+    if (msg.size() > websocket_write_size - header.size()) {
+      return false;
+    }
+    if (!ws_write_buffer_.empty() &&
+        ws_write_buffer_.size() + frame_size > websocket_write_size) {
+      return false;
+    }
+    // Both the encoder's reused header and the caller's payload may change
+    // before flush. Keep their bytes in bounded, connection-owned storage.
+    ws_write_buffer_.append(header);
+    ws_write_buffer_.append(msg);
+    return true;
+  }
+
   async_simple::coro::Lazy<std::error_code> write_websocket(
       std::string_view msg, opcode op = opcode::text, bool eof = true) {
     bool compressed = false;
@@ -719,6 +749,53 @@ class coro_http_connection
                                               asio::buffer(msg)};
     auto [ec, sz] = co_await async_write(buffers);
     co_return ec;
+  }
+
+  // Non-suspending buffered read. It decodes one complete data frame that is
+  // already in head_buf_. Returns false for anything the coroutine reader must
+  // handle: an incomplete header or payload, a control or reserved opcode,
+  // compression, or a payload over the connection limit.
+  bool try_read_websocket(websocket_result &result) {
+#ifdef CINATRA_ENABLE_GZIP
+    if (is_client_ws_compressed_) {
+      return false;
+    }
+#endif
+    if (head_buf_.size() < SHORT_HEADER) {
+      return false;
+    }
+    const char *data_ptr = asio::buffer_cast<const char *>(head_buf_.data());
+    const auto op = static_cast<uint8_t>(data_ptr[0]) & 0x0F;
+    if (op != 0x0 && op != 0x1 && op != 0x2) {
+      return false;
+    }
+    const bool fin = (static_cast<uint8_t>(data_ptr[0]) >> 7) != 0;
+    if (ws_.parse_header(data_ptr, ws_.len_bytes()) !=
+        ws_header_status::complete) {
+      return false;
+    }
+    const auto header_size = static_cast<size_t>(ws_.len_bytes());
+    const auto payload_length = ws_.payload_length();
+    if ((max_part_size_ != 0 && payload_length > max_part_size_) ||
+        payload_length > head_buf_.size() - header_size) {
+      return false;
+    }
+
+    head_buf_.consume(header_size);
+    ws_.reset_len_bytes();
+    detail::resize(body_, payload_length);
+    if (payload_length > 0) {
+      asio::buffer_copy(asio::buffer(body_.data(), payload_length),
+                        head_buf_.data(), payload_length);
+      head_buf_.consume(payload_length);
+    }
+    std::span<char> payload{body_.data(), payload_length};
+
+    result.type = ws_.parse_payload(payload);
+    result.eof = fin;
+    result.data = {payload.data(), payload.size()};
+    result.ec = {};
+    return true;
   }
 
   async_simple::coro::Lazy<websocket_result> read_websocket() {
