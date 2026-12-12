@@ -33,6 +33,14 @@ endif()
 
 add_test(NAME ${project_name} COMMAND test_cinatra)
 
+add_executable(test_worker_timers test_worker_timers.cpp main.cpp)
+target_compile_definitions(test_worker_timers PRIVATE ASYNC_SIMPLE_HAS_NOT_AIO)
+if (ENABLE_SSL)
+    target_link_libraries(test_worker_timers PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif ()
+add_test(NAME test_worker_timers COMMAND test_worker_timers)
+set_tests_properties(test_worker_timers PROPERTIES TIMEOUT 30)
+
 add_executable(test_http_pipeline test_http_pipeline.cpp main.cpp)
 target_compile_definitions(test_http_pipeline PRIVATE ASYNC_SIMPLE_HAS_NOT_AIO)
 if (ENABLE_SSL)

@@ -2,6 +2,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <coroutine>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -187,14 +188,13 @@ void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
         request.get_conn()->set_multi_buf(false);
         const auto ms = number(request.params_.at("ms"));
         if (ms > 0) {
-          using duration = std::chrono::steady_clock::duration;
+          using duration = async_simple::Executor::Duration;
           constexpr auto max_ms =
               std::chrono::duration_cast<std::chrono::milliseconds>(
                   duration::max())
                   .count();
-          co_await coro_io::sleep_for(
-              std::chrono::milliseconds(std::min<int64_t>(ms, max_ms)),
-              request.get_conn()->get_executor());
+          co_await request.get_conn()->get_executor()->after(
+              std::chrono::milliseconds(std::min<int64_t>(ms, max_ms)));
         }
         text(response, ms);
       });
