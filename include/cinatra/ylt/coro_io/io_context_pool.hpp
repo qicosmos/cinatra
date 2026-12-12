@@ -17,11 +17,13 @@
 #include <async_simple/Executor.h>
 #include <async_simple/coro/Lazy.h>
 
+#include <algorithm>
 #include <asio/dispatch.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
 #include <asio/steady_timer.hpp>
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -34,6 +36,8 @@
 #include <sched.h>
 #endif
 
+#include "detail/worker_timer_queue.hpp"
+
 namespace coro_io {
 
 inline asio::io_context **get_current() {
@@ -44,7 +48,10 @@ inline asio::io_context **get_current() {
 template <typename ExecutorImpl = asio::io_context::executor_type>
 class ExecutorWrapper : public async_simple::Executor {
  private:
+  friend class io_context_pool;
+
   ExecutorImpl executor_;
+  std::unique_ptr<detail::worker_timer_queue> timers_;
 
  public:
   ExecutorWrapper(ExecutorImpl executor) : executor_(executor) {}
@@ -94,6 +101,16 @@ class ExecutorWrapper : public async_simple::Executor {
 
  private:
   void schedule(Func func, Duration dur) override {
+    if (timers_) {
+      using clock_duration = std::chrono::steady_clock::duration;
+      constexpr auto max_delay =
+          std::chrono::duration_cast<Duration>((clock_duration::max)());
+      timers_->add(std::chrono::duration_cast<clock_duration>(
+                       std::clamp(dur, Duration::zero(), max_delay)),
+                   std::move(func));
+      return;
+    }
+
     auto timer = std::make_unique<asio::steady_timer>(executor_, dur);
     auto tm = timer.get();
     tm->async_wait([fn = std::move(func), timer = std::move(timer)](auto ec) {
@@ -126,6 +143,8 @@ class io_context_pool {
       auto work = asio::make_work_guard(*io_context);
       io_contexts_.push_back(io_context);
       auto executor = std::make_unique<coro_io::ExecutorWrapper<>>(
+          io_context->get_executor());
+      executor->timers_ = std::make_unique<detail::worker_timer_queue>(
           io_context->get_executor());
       executors.push_back(std::move(executor));
       work_.push_back(std::move(work));

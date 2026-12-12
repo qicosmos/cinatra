@@ -11,7 +11,6 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
-#include <queue>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -66,7 +65,7 @@ size_t worker_count() {
     return static_cast<size_t>(CPU_COUNT(&available));
   }
 #endif
-  return std::max(1u, std::thread::hardware_concurrency());
+  return (std::max)(1u, std::thread::hardware_concurrency());
 }
 
 int64_t query_sum(coro_http_request &request) {
@@ -80,104 +79,6 @@ int64_t query_sum(coro_http_request &request) {
 void text(coro_http_response &response, int64_t value) {
   response.add_header_span(text_headers);
   response.set_status_and_content(status_type::ok, std::to_string(value));
-}
-
-// Tuned /delay timer. One steady_timer per io thread wakes at the earliest
-// deadline and the pending coroutine handles live in a per-thread min-heap,
-// so a request costs a heap push instead of a timer object, a timer-queue
-// node and an await operation. Every deadline is still enforced exactly.
-struct delay_waiter {
-  std::chrono::steady_clock::time_point deadline;
-  std::coroutine_handle<> handle;
-};
-
-struct delay_waiter_later {
-  bool operator()(const delay_waiter &a, const delay_waiter &b) const {
-    return a.deadline > b.deadline;
-  }
-};
-
-class delay_timer {
- public:
-  template <typename Executor>
-  explicit delay_timer(Executor executor) : timer_(std::move(executor)) {}
-
-  void add(std::chrono::steady_clock::duration delay,
-           std::coroutine_handle<> handle) {
-    waiters_.push({std::chrono::steady_clock::now() + delay, handle});
-    if (!firing_) {
-      arm();
-    }
-  }
-
- private:
-  void arm() {
-    if (waiters_.empty()) {
-      armed_ = false;
-      return;
-    }
-    const auto earliest = waiters_.top().deadline;
-    if (armed_ && earliest >= armed_at_) {
-      return;
-    }
-    armed_ = true;
-    armed_at_ = earliest;
-    timer_.expires_at(earliest);
-    timer_.async_wait([this](const std::error_code &ec) {
-      on_wait(ec);
-    });
-  }
-
-  void on_wait(const std::error_code &ec) {
-    if (ec == asio::error::operation_aborted) {
-      return;  // superseded by a newly added earlier deadline
-    }
-    if (ec) {
-      armed_ = false;
-      return;
-    }
-    armed_ = false;
-    firing_ = true;
-    const auto now = std::chrono::steady_clock::now();
-    while (!waiters_.empty() && waiters_.top().deadline <= now) {
-      auto handle = waiters_.top().handle;
-      waiters_.pop();
-      handle.resume();
-    }
-    firing_ = false;
-    arm();
-  }
-
-  asio::steady_timer timer_;
-  std::priority_queue<delay_waiter, std::vector<delay_waiter>,
-                      delay_waiter_later>
-      waiters_;
-  bool armed_ = false;
-  bool firing_ = false;
-  std::chrono::steady_clock::time_point armed_at_{};
-};
-
-struct delay_sleep {
-  delay_timer &timer;
-  std::chrono::steady_clock::duration delay;
-
-  bool await_ready() const noexcept {
-    return delay <= std::chrono::steady_clock::duration::zero();
-  }
-  void await_suspend(std::coroutine_handle<> handle) {
-    timer.add(delay, handle);
-  }
-  void await_resume() const noexcept {}
-};
-
-template <typename Executor>
-delay_sleep sleep_on_thread_timer(std::chrono::steady_clock::duration delay,
-                                  Executor *executor) {
-  static thread_local std::unique_ptr<delay_timer> timer;
-  if (!timer) {
-    timer = std::make_unique<delay_timer>(executor->get_asio_executor());
-  }
-  return delay_sleep{*timer, delay};
 }
 
 // cinatra exposes chunked bodies as a stream. Consume them through that API,
@@ -287,8 +188,13 @@ void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
         request.get_conn()->set_multi_buf(false);
         const auto ms = number(request.params_.at("ms"));
         if (ms > 0) {
-          co_await sleep_on_thread_timer(std::chrono::milliseconds(ms),
-                                         request.get_conn()->get_executor());
+          using duration = async_simple::Executor::Duration;
+          constexpr auto max_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  (duration::max)())
+                  .count();
+          co_await request.get_conn()->get_executor()->after(
+              std::chrono::milliseconds(std::min<int64_t>(ms, max_ms)));
         }
         text(response, ms);
       });
