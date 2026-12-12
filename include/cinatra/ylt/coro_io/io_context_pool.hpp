@@ -104,7 +104,7 @@ class ExecutorWrapper : public async_simple::Executor {
     if (timers_) {
       using clock_duration = std::chrono::steady_clock::duration;
       constexpr auto max_delay =
-          std::chrono::duration_cast<Duration>(clock_duration::max());
+          std::chrono::duration_cast<Duration>((clock_duration::max)());
       timers_->add(std::chrono::duration_cast<clock_duration>(
                        std::clamp(dur, Duration::zero(), max_delay)),
                    std::move(func));

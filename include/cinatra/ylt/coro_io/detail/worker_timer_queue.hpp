@@ -32,8 +32,8 @@ class worker_timer_queue {
 
   void add(clock::duration delay, std::function<void()> resume) {
     const auto now = clock::now();
-    const auto wait = std::max(delay, clock::duration::zero());
-    const auto max_deadline = clock::time_point::max();
+    const auto wait = (std::max)(delay, clock::duration::zero());
+    const auto max_deadline = (clock::time_point::max)();
     const auto latest_start = max_deadline - wait;
     const auto deadline = now <= latest_start ? now + wait : max_deadline;
     asio::dispatch(executor_,

@@ -65,7 +65,7 @@ size_t worker_count() {
     return static_cast<size_t>(CPU_COUNT(&available));
   }
 #endif
-  return std::max(1u, std::thread::hardware_concurrency());
+  return (std::max)(1u, std::thread::hardware_concurrency());
 }
 
 int64_t query_sum(coro_http_request &request) {
@@ -191,7 +191,7 @@ void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
           using duration = async_simple::Executor::Duration;
           constexpr auto max_ms =
               std::chrono::duration_cast<std::chrono::milliseconds>(
-                  duration::max())
+                  (duration::max)())
                   .count();
           co_await request.get_conn()->get_executor()->after(
               std::chrono::milliseconds(std::min<int64_t>(ms, max_ms)));
