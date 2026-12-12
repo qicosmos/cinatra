@@ -32,12 +32,10 @@ class worker_timer_queue {
 
   void add(clock::duration delay, std::function<void()> resume) {
     const auto now = clock::now();
-    // Clamp at the largest representable deadline.
-    const auto deadline =
-        delay <= clock::duration::zero()
-            ? now
-            : (now > clock::time_point::max() - delay ? clock::time_point::max()
-                                                      : now + delay);
+    const auto wait = std::max(delay, clock::duration::zero());
+    const auto max_deadline = clock::time_point::max();
+    const auto latest_start = max_deadline - wait;
+    const auto deadline = now <= latest_start ? now + wait : max_deadline;
     asio::dispatch(executor_,
                    [this, deadline, resume = std::move(resume)]() mutable {
                      waiters_.push_back({deadline, std::move(resume)});
