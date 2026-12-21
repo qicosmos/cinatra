@@ -1697,6 +1697,52 @@ TEST_CASE("check connecton timeout") {
   CHECK(server.connection_count() == 0);
 }
 
+TEST_CASE("destroy server with queued check timer completion") {
+  for (int iteration = 0; iteration < 10; ++iteration) {
+    asio::io_context ioc;
+    auto work = asio::make_work_guard(ioc);
+    std::thread runner([&] {
+      ioc.run();
+    });
+
+    auto server = std::make_unique<coro_http_server>(ioc, "127.0.0.1:0");
+    server->set_check_duration(20ms);
+
+    // Hold the io_context thread until the check timer has expired, then
+    // queue a second blocker. When the first blocker returns, the reactor
+    // harvests the expired timer and queues its successful completion behind
+    // the second blocker.
+    std::promise<void> release_first;
+    auto first_released = release_first.get_future().share();
+    std::promise<void> release_second;
+    auto second_released = release_second.get_future().share();
+    std::promise<void> second_started;
+    auto second_started_future = second_started.get_future();
+
+    asio::post(ioc, [first_released] {
+      first_released.wait();
+    });
+    server->set_timeout_duration(1s);
+    std::this_thread::sleep_for(100ms);
+    asio::post(ioc, [second_released, &second_started] {
+      second_started.set_value();
+      second_released.wait();
+    });
+    release_first.set_value();
+    second_started_future.wait();
+    std::this_thread::sleep_for(80ms);
+
+    // Destroy the server while the timer completion is queued.
+    server.reset();
+    release_second.set_value();
+    std::this_thread::sleep_for(50ms);
+
+    work.reset();
+    ioc.stop();
+    runner.join();
+  }
+}
+
 TEST_CASE("test websocket with different message size") {
   cinatra::coro_http_server server(1, 9008);
   server.set_http_handler<cinatra::GET>(

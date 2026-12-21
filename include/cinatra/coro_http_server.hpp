@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -32,6 +33,15 @@ enum class file_resp_format_type {
 class coro_http_server {
   using file_cache_type = std::unordered_map<std::string, std::string>;
   using file_cache_ptr = std::shared_ptr<file_cache_type>;
+
+  // Shared with the check-timer handler so it can observe stop() without
+  // touching the server: with an external io_context the server may be
+  // destroyed while a successful timer completion is still queued. The mutex
+  // also makes stop() wait for an in-flight handler before it returns.
+  struct stop_state {
+    std::mutex mtx;
+    std::atomic<bool> stopped{false};
+  };
 
  public:
   coro_http_server(asio::io_context &ctx, unsigned short port,
@@ -147,12 +157,16 @@ class coro_http_server {
 
   // only call once, not thread safe.
   void stop() {
+    {
+      std::scoped_lock lock(stop_state_->mtx);
+      stop_state_->stopped = true;
+      check_timer_.cancel();
+    }
+
     if (out_ctx_ == nullptr && !thd_.joinable()) {
       return;
     }
 
-    stop_timer_ = true;
-    check_timer_.cancel();
     // Wake up the sleeping cache refresh coroutine so it can exit cleanly.
     cache_refresh_timer_.cancel();
     // Wait for the coroutine to fully exit before stopping the pool.
@@ -844,8 +858,12 @@ class coro_http_server {
 #endif
 
       conn->set_quit_callback(
-          [this](const uint64_t &id) {
-            std::scoped_lock lock(conn_mtx_);
+          [this, state = stop_state_](const uint64_t &id) {
+            std::scoped_lock lock(state->mtx);
+            if (state->stopped) {
+              return;
+            }
+            std::scoped_lock conn_lock(conn_mtx_);
             if (!connections_.empty())
               connections_.erase(id);
           },
@@ -900,7 +918,7 @@ class coro_http_server {
     while (true) {
       cache_refresh_timer_.expires_after(cache_refresh_interval_);
       bool timer_ok = co_await cache_refresh_timer_.async_await();
-      if (!timer_ok || stop_timer_) {
+      if (!timer_ok || stop_state_->stopped) {
         break;
       }
 
@@ -945,7 +963,7 @@ class coro_http_server {
 
       // Re-check stop flag: stop() may have been called while we were
       // doing file reads on the block executor.
-      if (stop_timer_) {
+      if (stop_state_->stopped) {
         break;
       }
 
@@ -961,8 +979,14 @@ class coro_http_server {
 
   void start_check_timer() {
     check_timer_.expires_after(check_duration_);
-    check_timer_.async_wait([this](auto ec) {
-      if (ec || stop_timer_) {
+    auto state = stop_state_;
+    check_timer_.async_wait([this, state](auto ec) {
+      if (ec) {
+        return;
+      }
+
+      std::scoped_lock lock(state->mtx);
+      if (state->stopped) {
         return;
       }
 
@@ -1243,7 +1267,7 @@ class coro_http_server {
   std::chrono::steady_clock::duration timeout_duration_{};
   asio::steady_timer check_timer_;
   bool need_check_ = false;
-  std::atomic<bool> stop_timer_ = false;
+  std::shared_ptr<stop_state> stop_state_ = std::make_shared<stop_state>();
 
   std::string static_dir_router_path_ = "";
   std::string static_dir_ = "";
