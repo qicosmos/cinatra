@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "cinatra/utils.hpp"
 #include "cinatra_log_wrapper.hpp"
@@ -131,12 +132,13 @@ class http_parser {
   int parse_response(const char *data, size_t size, int last_len) {
     int minor_version;
 
-    num_headers_ = CINATRA_MAX_HTTP_HEADER_FIELD_SIZE;
     const char *msg;
     size_t msg_len;
-    header_len_ = cinatra::detail::phr_parse_response(
-        data, size, &minor_version, &status_, &msg, &msg_len, headers_.data(),
-        &num_headers_, last_len);
+    header_len_ = parse_with_headers([&](http_header *headers) {
+      return detail::phr_parse_response(data, size, &minor_version, &status_,
+                                        &msg, &msg_len, headers, &num_headers_,
+                                        last_len);
+    });
     msg_ = {msg, msg_len};
     parse_body_len();
     if (header_len_ < 0) [[unlikely]] {
@@ -151,18 +153,18 @@ class http_parser {
   int parse_request(const char *data, size_t size, int last_len) {
     int minor_version;
 
-    num_headers_ = CINATRA_MAX_HTTP_HEADER_FIELD_SIZE;
-
     const char *method;
     size_t method_len;
     const char *url;
     size_t url_len;
 
     bool has_query{};
-    header_len_ = detail::phr_parse_request(
-        data, size, &method, &method_len, &url, &url_len, &minor_version,
-        headers_.data(), &num_headers_, last_len, has_connection_, has_close_,
-        has_upgrade_, has_query);
+    header_len_ = parse_with_headers([&](http_header *headers) {
+      return detail::phr_parse_request(data, size, &method, &method_len, &url,
+                                       &url_len, &minor_version, headers,
+                                       &num_headers_, last_len, has_connection_,
+                                       has_close_, has_upgrade_, has_query);
+    });
 
     if (header_len_ < 0) [[unlikely]] {
       CINATRA_LOG_WARNING << "parse http head failed";
@@ -209,9 +211,11 @@ class http_parser {
   bool has_upgrade() { return has_upgrade_; }
 
   std::string_view get_header_value(std::string_view key) const {
+    const auto *headers =
+        extended_headers_.empty() ? headers_.data() : extended_headers_.data();
     for (size_t i = 0; i < num_headers_; i++) {
-      if (detail::http_header_name_equal(headers_[i].name, key))
-        return headers_[i].value;
+      if (detail::http_header_name_equal(headers[i].name, key))
+        return headers[i].value;
     }
     return {};
   }
@@ -305,7 +309,9 @@ class http_parser {
   std::string_view url() const { return url_; }
 
   std::span<http_header> get_headers() {
-    return {headers_.data(), num_headers_};
+    return {
+        extended_headers_.empty() ? headers_.data() : extended_headers_.data(),
+        num_headers_};
   }
 
   void parse_query(std::string_view str) {
@@ -355,6 +361,24 @@ class http_parser {
   }
 
  private:
+  // Keep common headers inline. Pico reports a full destination as -1 with
+  // the number of slots exhausted. Retry at most once per parser, retaining
+  // the original field limit and a contiguous span for callers.
+  template <typename Parse>
+  int parse_with_headers(Parse parse) {
+    if (extended_headers_.empty()) {
+      num_headers_ = headers_.size();
+      int result = parse(headers_.data());
+      if (result != -1 || num_headers_ != headers_.size() ||
+          headers_.size() == CINATRA_MAX_HTTP_HEADER_FIELD_SIZE) {
+        return result;
+      }
+      extended_headers_.resize(CINATRA_MAX_HTTP_HEADER_FIELD_SIZE);
+    }
+    num_headers_ = extended_headers_.size();
+    return parse(extended_headers_.data());
+  }
+
   void output_error() {
     CINATRA_LOG_ERROR << "the field of http head is out of max limit "
                       << CINATRA_MAX_HTTP_HEADER_FIELD_SIZE
@@ -371,7 +395,10 @@ class http_parser {
   bool has_connection_{};
   bool has_close_{};
   bool has_upgrade_{};
-  std::array<http_header, CINATRA_MAX_HTTP_HEADER_FIELD_SIZE> headers_;
+  static constexpr size_t inline_fields =
+      (std::min<size_t>)(4, CINATRA_MAX_HTTP_HEADER_FIELD_SIZE);
+  std::array<http_header, inline_fields> headers_;
+  std::vector<http_header> extended_headers_;
   std::string_view method_;
   std::string_view url_;
   std::string_view full_url_;

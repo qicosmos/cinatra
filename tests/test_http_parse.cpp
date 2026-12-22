@@ -260,6 +260,39 @@ TEST_CASE("request content type follows header order and chunked precedence") {
         content_type::unknown);
 }
 
+TEST_CASE("header storage grows without changing order or the field limit") {
+  http_parser parser;
+  const size_t limit = CINATRA_MAX_HTTP_HEADER_FIELD_SIZE;
+  for (size_t n : {size_t{4}, size_t{5}, limit, limit + 1, size_t{1}}) {
+    CAPTURE(n);
+    std::string input = "GET /p?v=3 HTTP/1.1\r\n";
+    for (size_t i = 0; i < n; ++i) {
+      input += "X-" + std::to_string(i) + ": value\r\n";
+    }
+    input += "\r\n";
+    int rc = parser.parse_request(input.data(), input.size(), 0);
+    if (n > limit) {
+      CHECK(rc < 0);
+      continue;
+    }
+    REQUIRE(rc == static_cast<int>(input.size()));
+    REQUIRE(parser.get_headers().size() == n);
+    CHECK(parser.get_query_value("v") == "3");
+    CHECK(parser.get_headers().back().name == "X-" + std::to_string(n - 1));
+    CHECK(parser.get_header_value("x-0") == "value");
+  }
+
+  http_parser response;
+  constexpr std::string_view data =
+      "HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\nContent-Length: "
+      "12\r\n\r\n";
+  if (limit >= 5) {
+    REQUIRE(response.parse_response(data.data(), data.size(), 0) > 0);
+    CHECK(response.body_len() == 12);
+    CHECK(response.get_headers().size() == 5);
+  }
+}
+
 TEST_CASE("query and form fields are bounded") {
   auto make_fields = [](size_t count, bool unique) {
     std::string fields;
