@@ -1743,6 +1743,16 @@ TEST_CASE("destroy server with queued check timer completion") {
   }
 }
 
+TEST_CASE("destroy never started server with cache refresh enabled") {
+  for (int iteration = 0; iteration < 5; ++iteration) {
+    coro_http_server server(1, static_cast<unsigned short>(0),
+                            std::string("127.0.0.1"), false);
+    server.set_cache_refresh_interval(std::chrono::seconds(5));
+    server.set_timeout_duration(1s);
+    // never calls async_start or sync_start
+  }
+}
+
 TEST_CASE("test websocket with different message size") {
   cinatra::coro_http_server server(1, 9008);
   server.set_http_handler<cinatra::GET>(
