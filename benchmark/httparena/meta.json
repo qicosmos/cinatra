@@ -17,7 +17,7 @@
     "baseline", "pipelined", "limited-conn", "async",
     "connections-1m", "connections-1m-tls",
     "latency-1m", "latency-10k",
-    "json-comp", "json-tls", "static-tls", "8gbit",
+    "json", "json-comp", "json-tls", "static-tls", "8gbit",
     "echo-ws", "echo-ws-pipeline", "echo-ws-limited"
   ],
   "maintainers": ["qicosmos"]

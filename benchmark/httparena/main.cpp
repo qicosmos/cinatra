@@ -30,6 +30,7 @@
 #include "iguana/json_reader.hpp"
 #include "iguana/json_writer.hpp"
 #include "json_response.hpp"
+#include "json_round_trip.hpp"
 
 using httparena::Item;
 using httparena::JsonResponse;
@@ -291,6 +292,37 @@ void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
                                          request.get_conn()->get_executor());
         }
         text(response, ms);
+      });
+  server.set_http_handler<POST>(
+      "/json",
+      [multi_buffer](coro_http_request &request,
+                     coro_http_response &response) -> Lazy<void> {
+        request.get_conn()->set_multi_buf(multi_buffer);
+        std::string chunks;
+        std::string_view body = request.get_body();
+        if (request.is_chunked()) {
+          chunks = co_await read_chunked_body(request);
+          body = chunks;
+        }
+        auto key = request.get_query_value("k");
+        uint32_t k = 0;
+        if (!key.empty()) {
+          const auto end = key.data() + key.size();
+          const auto [ptr, ec] = std::from_chars(key.data(), end, k);
+          if (ec != std::errc{} || ptr != end || k > 999999999) {
+            response.set_status(status_type::bad_request);
+            co_return;
+          }
+        }
+        response.add_header_span(json_headers);
+        bool valid = false;
+        response.set_buffered_content([&](std::string &output) {
+          valid = httparena::round_trip_json(body, k, output);
+        });
+        if (!valid) {
+          response.set_status_and_content(
+              status_type::bad_request, R"({"error":"Invalid JSON document"})");
+        }
       });
   server.set_http_handler<GET>(
       "/json/:count",

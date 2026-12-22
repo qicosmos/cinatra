@@ -35,6 +35,11 @@ decryption; equal decoded JSON alone does not establish equal transfer sizes.
 - `/pipeline` returns `ok` through cinatra's response API. Only this constant
   endpoint borrows a static string literal.
 - `/delay/{ms}` uses `coro_io::sleep_for` on the connection's executor.
+- `POST /json?k=N` parses an object or array up to 1 MiB into an iguana DOM,
+  reverses each array and rotates it right by N modulo its length. It handles
+  nested arrays, escaped keys, integer and floating-point values. The parser
+  reuses per-thread capacity. Each request gets a fresh document and the
+  response owns the serialized bytes. Invalid documents receive HTTP 400.
 - `/json/{count}?m=N` selects the first `count` dataset items and computes every
   `total = price * quantity * N` on each request. The dataset owns the decoded
   strings and each row refers to them through views. Iguana serializes every
@@ -137,6 +142,7 @@ From a checkout of HttpArena with the cinatra entry installed:
 ```sh
 ./scripts/validate.sh cinatra
 ./scripts/benchmark.sh cinatra baseline
+./scripts/benchmark.sh cinatra json
 ./scripts/benchmark.sh cinatra json-comp
 ```
 

@@ -33,6 +33,13 @@ endif()
 
 add_test(NAME ${project_name} COMMAND test_cinatra)
 
+if(BUILD_HTTPARENA)
+    add_executable(test_httparena_json test_httparena_json.cpp main.cpp)
+    target_include_directories(test_httparena_json PRIVATE
+        ${cinatra_SOURCE_DIR}/iguana ${cinatra_SOURCE_DIR}/benchmark/httparena)
+    add_test(NAME test_httparena_json COMMAND test_httparena_json)
+endif()
+
 add_executable(test_http_pipeline test_http_pipeline.cpp main.cpp)
 target_compile_definitions(test_http_pipeline PRIVATE ASYNC_SIMPLE_HAS_NOT_AIO)
 if (ENABLE_SSL)
