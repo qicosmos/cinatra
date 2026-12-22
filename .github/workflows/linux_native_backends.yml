@@ -32,7 +32,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-14 clang-18 ninja-build cmake libssl-dev zlib1g-dev libdeflate-dev
+          sudo apt-get install -y g++-14 clang-18 ninja-build cmake libssl-dev zlib1g-dev libdeflate-dev libisal-dev
       - name: Configure separate sanitizer build
         shell: bash
         run: |
@@ -45,7 +45,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=${{ matrix.mode }} \
             -DCMAKE_CXX_FLAGS_DEBUG="$native_flags" \
             -DENABLE_SANITIZER=OFF -DBUILD_EXAMPLES=OFF -DBUILD_PRESS_TOOL=OFF \
-            -DBUILD_HTTPARENA=ON \
+            -DBUILD_HTTPARENA=ON -DHTTPARENA_ISAL=ON \
             -DCINATRA_ENABLE_LIBDEFLATE=ON -DCINATRA_TLS_BUFFERING=ON
       - name: Build affected targets
         run: |
@@ -53,7 +53,7 @@ jobs:
             test_http_pipeline test_static_precompressed test_tls_context test_websocket_buffering \
             test_gzip_stream test_time_util test_http_parse \
             test_tls_header_body \
-            test_cinatra httparena_server
+            test_cinatra test_httparena_json httparena_server
       - name: Run TLS, buffer, timer and shutdown regressions
         shell: bash
         working-directory: build-native/tests
@@ -63,7 +63,7 @@ jobs:
             native_prefix=(setarch x86_64 -R)
           fi
           "${native_prefix[@]}" ctest --test-dir .. --output-on-failure -j1 \
-            -R '^(test_http_pipeline|test_static_precompressed|test_tls_context|test_websocket_buffering|test_gzip_stream|test_time_util|test_http_parse|test_tls_header_body)$'
+            -R '^(test_http_pipeline|test_static_precompressed|test_tls_context|test_websocket_buffering|test_gzip_stream|test_time_util|test_http_parse|test_tls_header_body|test_httparena_json)$'
           "${native_prefix[@]}" ./test_cinatra \
             --test-case='server threads serve concurrent connections,server shutdown drains accept loops,listener failure stops all acceptors,shutdown drains handlers awaiting off-thread work,optimistic*,test server start and stop,test server sync_start and stop,test multipart early return keeps server valid,test max http header size,request field limits reject before routing'
       - name: Run TLS regressions with the socket BIO and default read buffer

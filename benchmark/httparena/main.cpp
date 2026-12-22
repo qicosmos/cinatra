@@ -200,7 +200,11 @@ Lazy<std::string> read_chunked_body(coro_http_request &request) {
 
 void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
                      bool multi_buffer = true) {
+#ifdef CINATRA_ENABLE_ISAL
+  int gzip_level = 2;
+#else
   int gzip_level = 1;
+#endif
   if (const auto *configured = std::getenv("CINATRA_GZIP_LEVEL")) {
     gzip_level = static_cast<int>(number(configured));
     if (gzip_level < -1 || gzip_level > 9) {
