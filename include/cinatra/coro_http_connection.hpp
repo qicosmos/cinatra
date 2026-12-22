@@ -56,9 +56,7 @@ class coro_http_connection
         socket_(std::move(socket)),
         router_(router),
         request_(parser_, this),
-        response_(this, default_headers) {
-    buffers_.reserve(3);
-  }
+        response_(this, default_headers) {}
 
   ~coro_http_connection() { close(); }
 
@@ -436,6 +434,8 @@ class coro_http_connection
     size_t size;
     if (multi_buf_) {
       if (need_to_bufffer) {
+        // Allocate descriptors only for connections using scatter/gather.
+        buffers_.reserve(16);
         // chunk_size_str_ owns the compact header until this write completes.
         response_.to_buffers_for_write(buffers_, chunk_size_str_);
       }
@@ -443,6 +443,10 @@ class coro_http_connection
     }
     else {
       if (need_to_bufffer) {
+        // Leave room for a short reply and its headers on the first write.
+        if (resp_str_.capacity() < 128) {
+          resp_str_.reserve(128);
+        }
         response_.build_resp_str(resp_str_);
       }
       std::tie(ec, size) = co_await async_write(asio::buffer(resp_str_));
