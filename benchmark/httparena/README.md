@@ -32,9 +32,15 @@ decryption; equal decoded JSON alone does not establish equal transfer sizes.
 ## Implementation
 
 - Routes and path/query parameters use cinatra's router and request APIs.
-- `/baseline11` sums all query values; POST also consumes and adds the body.
-  Chunked requests use cinatra's chunk reader. Both methods use a contiguous
-  response buffer for their small replies. `CON-1M` uses the same GET route.
+- `/baseline11` uses `request.for_each_query` to sum the first value of
+  each distinct name. The parser keeps up to two fields inline and still
+  counts duplicates against its input limit. `get_queries()` exposes the
+  same map as before. POST also consumes and adds the body.
+  `try_read_chunked` consumes a complete buffered chunk. Incomplete chunks
+  fall back to `read_chunked` with the original bytes intact. Both methods use
+  contiguous replies. Only a completed, synchronous write can return string
+  capacity to the worker. Pending writes keep the unsent bytes in the
+  connection. `CON-1M` uses the same GET route.
 - `/pipeline` returns `ok` through cinatra's response API. Only this constant
   endpoint borrows a static string literal.
 - `/delay/{ms}` batches deadlines behind one steady timer per I/O thread.
@@ -83,7 +89,14 @@ Each listener uses cinatra's normal pool with one event loop per available
 CPU. On Linux the count comes from `sched_getaffinity`, so a container cpuset
 is respected, including non-contiguous masks. `CINATRA_THREADS` can override
 the count for local comparisons. The framework creates its own SO_REUSEPORT
-acceptors and retains its default TCP_NODELAY. Baseline replies and TLS JSON,
+acceptors and retains its default TCP_NODELAY. On the plaintext listener the
+benchmark prearms `max(8, 256 / workers)` accepts per listener so that a
+burst of new sockets can be accepted while existing connections are active.
+`CINATRA_ACCEPT_DEPTH` overrides this setting for comparisons (1 to 1024).
+Cinatra's default remains 8 for owned plaintext listeners. TLS and externally
+managed executors use one accept per listener.
+
+Baseline replies and TLS JSON,
 echo and static-file replies use a contiguous response buffer. Other plain HTTP
 replies retain the default buffer sequence path. `CINATRA_TLS_MULTI_BUFFER=1`
 selects the buffer sequence path for TLS JSON/echo/static-file comparisons.

@@ -112,6 +112,15 @@ class coro_http_server {
 
   void set_no_delay(bool r) { no_delay_ = r; }
 
+  // Set before start. Only owned plaintext listeners prearm multiple
+  // accepts. TLS and externally managed executors keep one per listener.
+  void set_accept_depth(size_t depth) {
+    if (depth == 0) {
+      throw std::invalid_argument("accept depth must be positive");
+    }
+    accept_depth_ = depth;
+  }
+
   // Configure automatic Date and Server headers before starting the server.
   void set_default_response_headers(bool enabled) {
     default_response_headers_ = enabled;
@@ -165,7 +174,7 @@ class coro_http_server {
 #ifdef CINATRA_ENABLE_SSL
       prearm_accepts = prearm_accepts && !use_ssl_;
 #endif
-      const size_t accept_depth = prearm_accepts ? 8 : 1;
+      const size_t accept_depth = prearm_accepts ? accept_depth_ : 1;
       accept_pending_ = acceptors_.size() * accept_depth;
       auto on_accept_done = [promise, this](auto &&res) {
         if (res.hasError()) {
@@ -1343,6 +1352,7 @@ class coro_http_server {
   std::vector<std::shared_ptr<asio::ip::tcp::acceptor>> acceptors_;
   std::thread thd_;
   std::promise<void> acceptor_close_waiter_;
+  size_t accept_depth_ = 8;
   std::atomic<size_t> accept_pending_{0};
   std::atomic<bool> accept_failed_{false};
   bool no_delay_ = true;

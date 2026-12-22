@@ -72,9 +72,9 @@ size_t worker_count() {
 
 int64_t query_sum(coro_http_request &request) {
   int64_t sum = 0;
-  for (const auto &[name, value] : request.get_queries()) {
+  request.for_each_query([&](std::string_view, std::string_view value) {
     sum += number(value);
-  }
+  });
   return sum;
 }
 
@@ -419,6 +419,17 @@ int main() {
     }
     const auto threads = worker_count();
     coro_http_server server(threads, 8080);
+    // Give connection churn enough accept slots even on a small CPU set.
+    auto depth = std::max<size_t>(8, 256 / threads);
+    if (const auto *configured = std::getenv("CINATRA_ACCEPT_DEPTH")) {
+      auto value = number(configured);
+      if (value < 1 || value > 1024) {
+        throw std::runtime_error(
+            "CINATRA_ACCEPT_DEPTH must be between 1 and 1024");
+      }
+      depth = static_cast<size_t>(value);
+    }
+    server.set_accept_depth(depth);
     register_routes(server, dataset);
     std::unique_ptr<coro_http_server> tls;
     const auto *cert_env = std::getenv("TLS_CERT");
