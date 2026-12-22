@@ -224,7 +224,9 @@ class coro_http_connection
                 is_client_ws_compressed_ = false;
               }
 #endif
-              // websocket
+              // Create the codec before handing an upgraded socket to user
+              // code.
+              ws_state();
               build_ws_handshake_head();
               bool ok = co_await reply(true);  // response ws handshake
               if (!ok) {
@@ -339,8 +341,10 @@ class coro_http_connection
         }
         else {
           handle_session_for_response();
-          prepare_reply();
-          if (!try_write_reply()) {
+          if (multi_buf_ || !plain_socket()) {
+            co_await reply();
+          }
+          else if (!try_write_reply()) {
             co_await reply(false);
           }
         }
@@ -646,11 +650,12 @@ class coro_http_connection
   void set_websocket_auto_flush(bool enabled) { ws_auto_flush_ = enabled; }
 
   async_simple::coro::Lazy<std::error_code> flush_websocket() {
-    if (ws_write_buffer_.empty()) {
+    if (!websocket_ || websocket_->pending.empty()) {
       co_return std::error_code{};
     }
-    auto [ec, size] = co_await async_write(asio::buffer(ws_write_buffer_));
-    ws_write_buffer_.clear();
+    auto &pending = websocket_->pending;
+    auto [ec, size] = co_await async_write(asio::buffer(pending));
+    pending.clear();
     co_return ec;
   }
 
@@ -669,13 +674,15 @@ class coro_http_connection
       compressed = true;
     }
 #endif
-    auto header = ws_.encode_ws_header(msg.size(), op, eof, compressed, false);
+    auto &state = ws_state();
+    auto header =
+        state.codec.encode_ws_header(msg.size(), op, eof, compressed, false);
     auto frame_size = header.size() + msg.size();
     bool buffer_frame = !ws_auto_flush_ && static_cast<uint8_t>(op) < 0x8 &&
                         msg.size() <= websocket_write_size - header.size();
-    if (!ws_write_buffer_.empty() &&
+    if (!state.pending.empty() &&
         (!buffer_frame ||
-         ws_write_buffer_.size() + frame_size > websocket_write_size)) {
+         state.pending.size() + frame_size > websocket_write_size)) {
       if (auto ec = co_await flush_websocket(); ec) {
         co_return ec;
       }
@@ -683,8 +690,8 @@ class coro_http_connection
     if (buffer_frame) {
       // Both the encoder's reused header and the caller's payload may change
       // before flush. Keep their bytes in bounded, connection-owned storage.
-      ws_write_buffer_.append(header);
-      ws_write_buffer_.append(msg);
+      state.pending.append(header);
+      state.pending.append(msg);
       co_return std::error_code{};
     }
     std::array<asio::const_buffer, 2> buffers{asio::buffer(header),
@@ -704,18 +711,19 @@ class coro_http_connection
       co_return result;
     }
 
+    auto &codec = ws_state().codec;
     while (true) {
       const char *data_ptr = asio::buffer_cast<const char *>(head_buf_.data());
-      auto status = ws_.parse_header(data_ptr, ws_.len_bytes());
+      auto status = codec.parse_header(data_ptr, codec.len_bytes());
       if (status == ws_header_status::complete) {
-        head_buf_.consume(ws_.len_bytes());
-        ws_.reset_len_bytes();
+        head_buf_.consume(codec.len_bytes());
+        codec.reset_len_bytes();
         std::span<char> payload{};
-        auto payload_length = ws_.payload_length();
+        auto payload_length = codec.payload_length();
 
         if (max_part_size_ != 0 && payload_length > max_part_size_) {
           std::string close_reason = "message_too_big";
-          std::string close_msg = ws_.format_close_payload(
+          std::string close_msg = codec.format_close_payload(
               close_code::too_big, close_reason.data(), close_reason.size());
           co_await write_websocket(close_msg, opcode::close);
           close();
@@ -761,7 +769,7 @@ class coro_http_connection
           payload = body_;
         }
 
-        ws_frame_type type = ws_.parse_payload(payload);
+        ws_frame_type type = codec.parse_payload(payload);
 
         switch (type) {
           case cinatra::ws_frame_type::WS_ERROR_FRAME:
@@ -792,11 +800,11 @@ class coro_http_connection
             }
 #endif
             close_frame close_frame =
-                ws_.parse_close_payload(payload.data(), payload.size());
+                codec.parse_close_payload(payload.data(), payload.size());
             result.eof = true;
             result.data = {close_frame.message, close_frame.length};
 
-            std::string close_msg = ws_.format_close_payload(
+            std::string close_msg = codec.format_close_payload(
                 close_code::normal, close_frame.message, close_frame.length);
 
             co_await write_websocket(close_msg, opcode::close);
@@ -823,8 +831,8 @@ class coro_http_connection
         co_return result;
       }
       else if (status == ws_header_status::incomplete) {
-        if (head_buf_.size() < size_t(ws_.len_bytes())) {
-          auto ec = co_await read_websocket_buffer(ws_.len_bytes());
+        if (head_buf_.size() < size_t(codec.len_bytes())) {
+          auto ec = co_await read_websocket_buffer(codec.len_bytes());
           if (ec) {
             close();
             result.ec = ec;
@@ -846,14 +854,15 @@ class coro_http_connection
 #ifdef CINATRA_ENABLE_GZIP
   bool gzip_compress(std::span<char> &payload, websocket_result &result) {
     if (is_client_ws_compressed_) {
-      inflate_str_.clear();
+      auto &inflated = ws_state().inflated;
+      inflated.clear();
       if (!cinatra::gzip_codec::inflate({payload.data(), payload.size()},
-                                        inflate_str_)) {
+                                        inflated)) {
         CINATRA_LOG_ERROR << "compress data error";
         result.ec = std::make_error_code(std::errc::protocol_error);
         return false;
       }
-      payload = inflate_str_;
+      payload = inflated;
     }
     return true;
   }
@@ -1127,16 +1136,21 @@ class coro_http_connection
     }
   }
 
-  // Called only by the connection loop on the socket executor. Keep the
-  // caller's asynchronous reply path for TLS and for large or blocked writes.
+  // Only the socket executor enters this path. A worker can reuse capacity
+  // after a full synchronous write. On every fallback the connection retains
+  // its own string until the last byte has been sent.
   bool try_write_reply() {
+    thread_local std::string scratch;
+    if (resp_str_.empty() && scratch.capacity() > resp_str_.capacity()) {
+      resp_str_.swap(scratch);
+    }
+    prepare_reply();
 #ifdef INJECT_FOR_HTTP_SEVER_TEST
     if (write_failed_forever_) {
       return false;
     }
 #endif
-    if (multi_buf_ || !plain_socket() ||
-        resp_str_.size() > optimistic_write_limit) {
+    if (resp_str_.size() > optimistic_write_limit) {
       return false;
     }
     set_last_time();
@@ -1147,12 +1161,15 @@ class coro_http_connection
       close();
       return true;
     }
-    if (n == resp_str_.size()) {
-      return true;
+    if (n != resp_str_.size()) {
+      resp_str_.erase(0, n);
+      return false;
     }
-    // The fallback sends exactly the unsent suffix, owned by the connection.
-    resp_str_.erase(0, n);
-    return false;
+    if (resp_str_.capacity() <= optimistic_write_limit) {
+      resp_str_.clear();
+      resp_str_.swap(scratch);
+    }
+    return true;
   }
 
   static constexpr size_t optimistic_write_limit = 4 * 1024;
@@ -1406,14 +1423,26 @@ class coro_http_connection
   std::string resp_str_;
   bool multipart_body_finished_ = false;
 
+  struct websocket_state {
+    websocket codec;
+    std::string pending;
+#ifdef CINATRA_ENABLE_GZIP
+    std::string inflated;
+#endif
+  };
+
+  websocket_state &ws_state() {
+    if (!websocket_) {
+      websocket_ = std::make_unique<websocket_state>();
+    }
+    return *websocket_;
+  }
+
+  std::unique_ptr<websocket_state> websocket_;
+  bool ws_auto_flush_ = true;
 #ifdef CINATRA_ENABLE_GZIP
   bool is_client_ws_compressed_ = false;
-  std::string inflate_str_;
 #endif
-
-  websocket ws_;
-  bool ws_auto_flush_ = true;
-  std::string ws_write_buffer_;
 #ifdef CINATRA_ENABLE_SSL
   std::shared_ptr<asio::ssl::context> ssl_ctx_;
 #ifdef CINATRA_OPENSSL_SOCKET_BIO
