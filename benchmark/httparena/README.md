@@ -6,7 +6,11 @@ GCC 14, Release optimization and LTO. The upstream HttpArena entry pins a comple
 cinatra revision and explicitly enables x86-64-v3 for its benchmark host.
 Local CMake and Docker builds leave that CPU requirement disabled by default.
 The entry is marked `tuned`. It uses contiguous buffers for small baseline
-replies and by default for TLS responses, and gzip level 1 for compressed JSON.
+replies and by default for TLS responses, and gzip for compressed JSON.
+The container builds with GCC profile-guided optimization. During the build,
+`train.py` generates temporary data and a certificate, then exercises the
+instrumented server over HTTP and TLS. The final build consumes those counters.
+No training data or profiles are needed at runtime.
 
 The entry requests the `flagship` maturity tier based on existing downstream use:
 [yalantinglibs documents cinatra as its coro_http implementation](https://github.com/alibaba/yalantinglibs/blob/54f9c0642386e7860e8e11ada698c484dc562d7d/README.md#standalone-sublibraries),
@@ -28,13 +32,23 @@ decryption; equal decoded JSON alone does not establish equal transfer sizes.
 ## Implementation
 
 - Routes and path/query parameters use cinatra's router and request APIs.
-- `/baseline11` sums all query values; POST also consumes and adds the body.
-  Chunked requests use cinatra's chunk reader. Both methods use a contiguous
-  response buffer for their small replies. `CON-1M` and `CON-1M-TLS` use
-  the existing GET route on their respective plain and TLS listeners.
+- `/baseline11` uses `request.for_each_query` to sum the first value of
+  each distinct name. The parser keeps up to two fields inline and still
+  counts duplicates against its input limit. `get_queries()` exposes the
+  same map as before. POST also consumes and adds the body.
+  `try_read_chunked` consumes a complete buffered chunk. Incomplete chunks
+  fall back to `read_chunked` with the original bytes intact. Both methods use
+  contiguous replies. Only a completed, synchronous write can return string
+  capacity to the worker. Pending writes keep the unsent bytes in the
+  connection. `CON-1M` uses the same GET route.
 - `/pipeline` returns `ok` through cinatra's response API. Only this constant
   endpoint borrows a static string literal.
-- `/delay/{ms}` uses `coro_io::sleep_for` on the connection's executor.
+- `/delay/{ms}` batches deadlines behind one steady timer per I/O thread.
+- `POST /json?k=N` parses an object or array up to 1 MiB into an iguana DOM,
+  reverses each array and rotates it right by N modulo its length. It handles
+  nested arrays, escaped keys, integer and floating-point values. The parser
+  reuses per-thread capacity. Each request gets a fresh document and the
+  response owns the serialized bytes. Invalid documents receive HTTP 400.
 - `/json/{count}?m=N` selects the first `count` dataset items and computes every
   `total = price * quantity * N` on each request. The dataset owns the decoded
   strings and each row refers to them through views. Iguana serializes every
@@ -75,7 +89,14 @@ Each listener uses cinatra's normal pool with one event loop per available
 CPU. On Linux the count comes from `sched_getaffinity`, so a container cpuset
 is respected, including non-contiguous masks. `CINATRA_THREADS` can override
 the count for local comparisons. The framework creates its own SO_REUSEPORT
-acceptors and retains its default TCP_NODELAY. Baseline replies and TLS JSON,
+acceptors and retains its default TCP_NODELAY. On the plaintext listener the
+benchmark prearms `max(8, 256 / workers)` accepts per listener so that a
+burst of new sockets can be accepted while existing connections are active.
+`CINATRA_ACCEPT_DEPTH` overrides this setting for comparisons (1 to 1024).
+Cinatra's default remains 8 for owned plaintext listeners. TLS and externally
+managed executors use one accept per listener.
+
+Baseline replies and TLS JSON,
 echo and static-file replies use a contiguous response buffer. Other plain HTTP
 replies retain the default buffer sequence path. `CINATRA_TLS_MULTI_BUFFER=1`
 selects the buffer sequence path for TLS JSON/echo/static-file comparisons.
@@ -123,7 +144,9 @@ docker build -f benchmark/httparena/Dockerfile -t httparena-cinatra .
 For a CPU that supports x86-64-v3, opt in with
 `-DHTTPARENA_X86_64_V3=ON` in CMake or
 `--build-arg HTTPARENA_X86_64_V3=ON` in Docker. A binary built with this option
-requires that CPU feature level at runtime.
+requires that CPU feature level at runtime. To match the upstream x86-64
+container, pass both `--build-arg HTTPARENA_X86_64_V3=ON` and
+`--build-arg HTTPARENA_PICOTLS_TLS=ON`. The latter requires the socket BIO.
 
 The Linux Docker build enables `HTTPARENA_FILE_IO_URING` by default and installs
 liburing. It requires a kernel supporting io_uring (5.10 or later) and a container
@@ -137,15 +160,15 @@ From a checkout of HttpArena with the cinatra entry installed:
 ```sh
 ./scripts/validate.sh cinatra
 ./scripts/benchmark.sh cinatra baseline
+./scripts/benchmark.sh cinatra json
 ./scripts/benchmark.sh cinatra json-comp
 ```
 
 On a benchmark host provisioned for one million simultaneous sockets and
-250,000 requests per second, run the two full-scale profiles.
+250,000 requests per second, run the full-scale connection profile.
 
 ```sh
 ./scripts/benchmark.sh cinatra connections-1m
-./scripts/benchmark.sh cinatra connections-1m-tls
 ```
 
 ### Gzip and TLS buffering options
@@ -158,8 +181,12 @@ application dictionary is cached. Compressed bytes and sizes can differ from
 zlib, so performance comparisons must include actual response sizes.
 
 `CINATRA_GZIP_LEVEL` configures the handler's native gzip level in the range
--1 through 9. Both standalone builds and the Docker image default to 1.
-Compression-ratio weighting must be included when comparing these settings.
+-1 through 9. Standalone builds default to 1. With `HTTPARENA_ISAL=ON`
+(the Docker default), the benchmark defaults to 2. This option requires
+libdeflate and ISA-L (`libisal-dev` on Ubuntu). The native gzip writer tries
+ISA-L for levels 1 and 2 on buffered inputs below 16 KiB and falls back to
+libdeflate. Each worker reuses its own compression workspace. The streaming
+zlib path is unchanged. Compare response sizes as well as throughput.
 
 Each TLS listener loads its credentials once when it starts and shares that
 initialized context across its connections. Recreate the server with the new

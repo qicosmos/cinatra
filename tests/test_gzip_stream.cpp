@@ -166,7 +166,7 @@ TEST_CASE("gzip stream handles input and output boundaries") {
                       8191u, 8192u, 8193u, 16383u, 16384u, 16385u, 262144u}) {
     CAPTURE(size);
     auto data = make_payload(size);
-    for (int level : {-1, 0, 1, 9}) {
+    for (int level : {-1, 0, 1, 2, 9}) {
       CAPTURE(level);
       std::string encoded;
       REQUIRE(gzip_codec::compress(data, encoded, level));

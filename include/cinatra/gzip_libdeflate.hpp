@@ -1,6 +1,9 @@
 #pragma once
 
 #include <libdeflate.h>
+#ifdef CINATRA_ENABLE_ISAL
+#include <isa-l/igzip_lib.h>
+#endif
 
 #include <functional>
 #include <memory>
@@ -16,6 +19,48 @@ inline bool compress_small(std::string_view input, std::string &output,
   if (level < -1 || level > 9) {
     return false;
   }
+  std::less<const char *> less;
+  if (!input.empty() && less(input.data(), output.data() + output.size() + 1) &&
+      less(output.data(), input.data() + input.size())) {
+    std::string owned(input);
+    return compress_small(owned, output, level);
+  }
+#ifdef CINATRA_ENABLE_ISAL
+  // A stateless deflate call consumes the entire input. Reuse only its
+  // workspace. The caller limits this path to inputs below 16 KiB.
+  if ((level == 1 || level == 2) && input.size() < 16384) {
+    struct workspace {
+      isal_zstream stream;
+      alignas(64) uint8_t scratch[ISAL_DEF_LVL2_SMALL];
+    };
+    thread_local auto work = std::make_unique<workspace>();
+    auto &stream = work->stream;
+    isal_deflate_stateless_init(&stream);
+    stream.gzip_flag = IGZIP_GZIP;
+    stream.level = level;
+    stream.level_buf = work->scratch;
+    stream.level_buf_size = sizeof(work->scratch);
+    stream.end_of_stream = 1;
+    // ISA-L's C interface uses a mutable cursor even for read-only input.
+    stream.next_in = reinterpret_cast<uint8_t *>(
+        const_cast<char *>(input.empty() ? "" : input.data()));
+    stream.avail_in = static_cast<uint32_t>(input.size());
+    const auto pos = output.size();
+    // Allow a stored block plus the gzip wrapper and trailer.
+    const auto room = input.size() + 32;
+    if (room > output.max_size() - pos) {
+      return false;
+    }
+    output.resize(pos + room);
+    stream.next_out = reinterpret_cast<uint8_t *>(output.data() + pos);
+    stream.avail_out = static_cast<uint32_t>(room);
+    if (isal_deflate_stateless(&stream) == COMP_OK) {
+      output.resize(pos + stream.total_out);
+      return true;
+    }
+    output.resize(pos);
+  }
+#endif
   struct compressor_slot {
     std::unique_ptr<libdeflate_compressor,
                     decltype(&libdeflate_free_compressor)>
@@ -32,12 +77,6 @@ inline bool compress_small(std::string_view input, std::string &output,
     }
     cached.value = std::move(replacement);
     cached.level = requested;
-  }
-  std::less<const char *> less;
-  if (!input.empty() && less(input.data(), output.data() + output.size() + 1) &&
-      less(output.data(), input.data() + input.size())) {
-    std::string owned(input);
-    return compress_small(owned, output, level);
   }
   const auto prefix = output.size();
   const auto bound =

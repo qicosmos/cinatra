@@ -843,6 +843,30 @@ TEST_CASE("server threads serve concurrent connections") {
   CHECK(started.value() == asio::error::operation_aborted);
 }
 
+TEST_CASE("custom accept depth drains pending sockets at shutdown") {
+  coro_http_server server(1, 0, "127.0.0.1", false);
+  CHECK_THROWS_AS(server.set_accept_depth(0), std::invalid_argument);
+  server.set_accept_depth(256);
+  std::promise<void> entered;
+  auto ready = entered.get_future();
+  server.set_http_handler<GET>(
+      "/ready", [&](coro_http_request &, coro_http_response &response) {
+        response.set_status_and_content(status_type::ok, "ready");
+        entered.set_value();
+      });
+  auto started = server.async_start();
+  asio::io_context context;
+  asio::ip::tcp::socket peer(context);
+  peer.connect({asio::ip::address_v4::loopback(), server.port()});
+  asio::write(peer,
+              asio::buffer("GET /ready HTTP/1.1\r\nHost: test\r\n\r\n"sv));
+  REQUIRE(ready.wait_for(5s) == std::future_status::ready);
+  server.stop();
+  started.wait();
+  CHECK(started.value() == asio::error::operation_aborted);
+  CHECK(server.connection_count() == 0);
+}
+
 TEST_CASE("server shutdown drains accept loops") {
   for (size_t thread_count : {1, 3, 8}) {
     for (int iteration = 0; iteration < 10; ++iteration) {

@@ -7,65 +7,9 @@
 #include <thread>
 #include <vector>
 
+#include "cinatra/coro_http_server.hpp"
 #include "cinatra/http_header_matcher.hpp"
 #include "cinatra/ylt/coro_io/coro_io.hpp"
-
-namespace pipeline_test_io {
-struct read_control {
-  std::string initial_data;
-  asio::streambuf *buffer = nullptr;
-
-  std::string_view buffered() const {
-    return {static_cast<const char *>(buffer->data().data()), buffer->size()};
-  }
-};
-inline thread_local read_control *current = nullptr;
-
-struct scoped_control {
-  explicit scoped_control(read_control &control) { current = &control; }
-  ~scoped_control() { current = nullptr; }
-};
-}  // namespace pipeline_test_io
-
-// Select this overload only in this test translation unit. It supplies one
-// controlled header read; subsequent reads use the real TCP/TLS stream.
-namespace coro_io {
-template <typename Socket, typename Match>
-async_simple::coro::Lazy<std::pair<std::error_code, size_t>>
-controlled_header_read(Socket &socket, asio::streambuf &buffer, Match matcher) {
-  auto *control = pipeline_test_io::current;
-  if (control) {
-    control->buffer = &buffer;
-    if (!control->initial_data.empty()) {
-      buffer.sputn(control->initial_data.data(), control->initial_data.size());
-      control->initial_data.clear();
-      auto buffers = buffer.data();
-      auto begin = asio::buffers_begin(buffers);
-      auto match = matcher(begin, asio::buffers_end(buffers));
-      if (match.second) {
-        co_return std::make_pair(std::error_code{},
-                                 size_t(match.first - begin));
-      }
-    }
-  }
-  co_return co_await coro_io::async_read_until<Socket, asio::streambuf, Match>(
-      socket, buffer, matcher);
-}
-template <typename Socket>
-async_simple::coro::Lazy<std::pair<std::error_code, size_t>> async_read_until(
-    Socket &socket, asio::streambuf &buffer,
-    cinatra::detail::http_header_matcher matcher) {
-  return controlled_header_read(socket, buffer, matcher);
-}
-template <typename Socket>
-async_simple::coro::Lazy<std::pair<std::error_code, size_t>> async_read_until(
-    Socket &socket, asio::streambuf &buffer,
-    cinatra::detail::bounded_http_header_matcher matcher) {
-  return controlled_header_read(socket, buffer, matcher);
-}
-}  // namespace coro_io
-
-#include "cinatra/coro_http_server.hpp"
 #include "doctest/doctest.h"
 
 using namespace cinatra;
@@ -189,8 +133,12 @@ struct pipeline_test {
            size_t expected_handled = static_cast<size_t>(-1)) {
     // Fix the first read's contents independently of TCP/TLS packet boundaries.
     const auto seeded_size = std::min<size_t>(prefix.size(), 512);
-    pipeline_test_io::read_control reads{prefix.substr(0, seeded_size)};
-    pipeline_test_io::scoped_control controlled_read(reads);
+    auto &input = connection->header_buffer_for_test();
+    input.sputn(prefix.data(), seeded_size);
+    auto buffered = [&]() {
+      return std::string_view(static_cast<const char *>(input.data().data()),
+                              input.size());
+    };
     auto wire_prefix = prefix.substr(seeded_size);
     asio::steady_timer deadline(context);
     bool client_done = false;
@@ -240,8 +188,7 @@ struct pipeline_test {
           for (size_t j = 0; j < replies_before_suffix; ++j) {
             consumed = prefix.find(TWO_CRCF, consumed) + TWO_CRCF.size();
           }
-          REQUIRE(reads.buffer != nullptr);
-          CHECK(reads.buffered() == prefix.substr(consumed));
+          CHECK(buffered() == prefix.substr(consumed));
           // Only release the suffix after checking the exact buffered tail.
           auto [ec, _] =
               co_await coro_io::async_write(stream, asio::buffer(suffix));
@@ -254,8 +201,7 @@ struct pipeline_test {
         CHECK(body == expected[i]);
       }
       if ((statuses.empty() ? expected_status : statuses.back()) == 200) {
-        REQUIRE(reads.buffer != nullptr);
-        CHECK(reads.buffered().empty());
+        CHECK(buffered().empty());
       }
       else {
         char byte;
@@ -293,13 +239,12 @@ struct pipeline_test {
         (!statuses.empty() && statuses.back() != 200)) {
       CHECK(connection->has_closed());
       // The valid request was consumed; the malformed tail was not replayed.
-      REQUIRE(reads.buffer != nullptr);
       if (statuses.empty()) {
-        CHECK(reads.buffered() ==
+        CHECK(buffered() ==
               prefix.substr(prefix.find(TWO_CRCF) + TWO_CRCF.size()));
       }
       else {
-        CHECK(reads.buffered().empty());
+        CHECK(buffered().empty());
       }
     }
     connection->close();
@@ -326,6 +271,128 @@ struct pipeline_test {
   }
 };
 }  // namespace
+
+TEST_CASE(
+    "buffered chunk reads leave incomplete chunks for the stream reader") {
+  pipeline_test test(false, false);
+  auto &input = test.connection->header_buffer_for_test();
+  const std::string wire = "a\r\n0123456789\r\n0\r\n\r\n";
+  for (size_t split = 0; split < wire.size(); ++split) {
+    CAPTURE(split);
+    input.sputn(wire.data(), split);
+    const auto initial = input.size();
+    chunked_result result{{}, false, "unchanged"};
+    if (split < 15) {
+      CHECK_FALSE(test.connection->try_read_chunked(result));
+      CHECK(result.data == "unchanged");
+      CHECK(input.size() == initial);
+    }
+    else {
+      REQUIRE(test.connection->try_read_chunked(result));
+      CHECK_FALSE(result.eof);
+      CHECK(result.data == "0123456789");
+      CHECK_FALSE(test.connection->try_read_chunked(result));
+      CHECK(input.size() == split - 15);
+    }
+    input.consume(input.size());
+  }
+  for (auto bad : {"z\r\n", "2;ext=v\r\nab\r\n", "2\r\nabXX", "0\r\n\r\ntail",
+                   "ffffffffffffffff\r\n"}) {
+    input.sputn(bad, std::char_traits<char>::length(bad));
+    chunked_result result;
+    CHECK_FALSE(test.connection->try_read_chunked(result));
+    CHECK(input.size() == std::char_traits<char>::length(bad));
+    input.consume(input.size());
+  }
+
+  // Start reading with only the chunk prefix. The stream reader must
+  // suspend before the peer supplies the rest of the first chunk.
+  input.sputn(wire.data(), 6);
+  bool complete = false;
+  auto consume = [&]() -> async_simple::coro::Lazy<void> {
+    chunked_result chunk;
+    REQUIRE_FALSE(test.connection->try_read_chunked(chunk));
+    chunk = co_await test.connection->read_chunked();
+    REQUIRE_FALSE(chunk.ec);
+    CHECK(chunk.data == "0123456789");
+    complete = true;
+  };
+  consume().start([](auto &&result) {
+    CHECK_FALSE(result.hasError());
+  });
+  REQUIRE_FALSE(complete);
+  asio::write(test.peer, asio::buffer(wire.data() + 6, 9));
+  test.context.run();
+  CHECK(complete);
+
+  input.sputn(wire.data(), wire.size());
+  chunked_result chunk;
+  REQUIRE(test.connection->try_read_chunked(chunk));
+  CHECK(chunk.data == "0123456789");
+  REQUIRE(test.connection->try_read_chunked(chunk));
+  CHECK(chunk.eof);
+  CHECK(input.size() == 0);
+  test.connection->close();
+  test.context.restart();
+  test.context.run();
+}
+
+TEST_CASE("plain replies survive a blocked socket and a partial header") {
+  pipeline_test test(false, false);
+  auto &socket = test.connection->tcp_socket();
+  socket.set_option(asio::socket_base::send_buffer_size(1024));
+  test.peer.set_option(asio::socket_base::receive_buffer_size(1024));
+  socket.non_blocking(true);
+  std::string padding(4096, 'p');
+  size_t filled = 0;
+  std::error_code ec;
+  while (filled < 1024 * 1024 && !ec) {
+    filled += socket.write_some(asio::buffer(padding), ec);
+  }
+  REQUIRE((ec == asio::error::would_block || ec == asio::error::try_again));
+
+  const std::string body(3000, 'v');
+  bool called = false;
+  bool done = false;
+  test.router.set_http_handler<GET>(
+      "/blocked",
+      [&](coro_http_request &request, coro_http_response &response) {
+        CHECK(test.context.get_executor().running_in_this_thread());
+        called = true;
+        request.get_conn()->set_multi_buf(false);
+        response.set_status_and_content(status_type::ok, body);
+      });
+  std::string request = "GET /blocked HTTP/1.1\r\nHost: test\r\nX-Long: " +
+                        std::string(512, 'x') + "\r\nConnection: close\r\n\r\n";
+  test.connection->start().via(&test.executor).start([&](auto &&result) {
+    CHECK_FALSE(result.hasError());
+    done = true;
+  });
+  asio::write(test.peer, asio::buffer(request.data(), request.size() - 1));
+  test.context.poll();
+  CHECK_FALSE(called);
+  asio::write(test.peer, asio::buffer(request.data() + request.size() - 1, 1));
+  // Only drain the peer after dispatch, when the server has attempted to
+  // write its response into the full send buffer.
+  while (!called && !done) {
+    REQUIRE(test.context.run_one() != 0);
+  }
+  REQUIRE(called);
+  std::string received;
+  asio::async_read(test.peer, asio::dynamic_buffer(received),
+                   [](std::error_code error, size_t) {
+                     CHECK(error == asio::error::eof);
+                   });
+  test.context.run();
+  REQUIRE(done);
+  REQUIRE(received.size() > filled);
+  CHECK(received.substr(0, filled) == std::string(filled, 'p'));
+  auto reply = std::string_view(received).substr(filled);
+  REQUIRE(reply.starts_with("HTTP/1.1 200"));
+  auto pos = reply.find(TWO_CRCF);
+  REQUIRE(pos != std::string_view::npos);
+  CHECK(reply.substr(pos + TWO_CRCF.size()) == body);
+}
 
 TEST_CASE("pipeline preserves incomplete request tails") {
   bool tls = false;

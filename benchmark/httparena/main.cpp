@@ -30,6 +30,7 @@
 #include "iguana/json_reader.hpp"
 #include "iguana/json_writer.hpp"
 #include "json_response.hpp"
+#include "json_round_trip.hpp"
 
 using httparena::Item;
 using httparena::JsonResponse;
@@ -71,9 +72,9 @@ size_t worker_count() {
 
 int64_t query_sum(coro_http_request &request) {
   int64_t sum = 0;
-  for (const auto &[name, value] : request.get_queries()) {
+  request.for_each_query([&](std::string_view, std::string_view value) {
     sum += number(value);
-  }
+  });
   return sum;
 }
 
@@ -185,7 +186,10 @@ delay_sleep sleep_on_thread_timer(std::chrono::steady_clock::duration delay,
 Lazy<std::string> read_chunked_body(coro_http_request &request) {
   std::string body;
   while (true) {
-    auto chunk = co_await request.get_conn()->read_chunked();
+    chunked_result chunk;
+    if (!request.get_conn()->try_read_chunked(chunk)) {
+      chunk = co_await request.get_conn()->read_chunked();
+    }
     if (chunk.ec) {
       throw std::system_error(chunk.ec);
     }
@@ -199,7 +203,11 @@ Lazy<std::string> read_chunked_body(coro_http_request &request) {
 
 void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
                      bool multi_buffer = true) {
+#ifdef CINATRA_ENABLE_ISAL
+  int gzip_level = 2;
+#else
   int gzip_level = 1;
+#endif
   if (const auto *configured = std::getenv("CINATRA_GZIP_LEVEL")) {
     gzip_level = static_cast<int>(number(configured));
     if (gzip_level < -1 || gzip_level > 9) {
@@ -292,6 +300,37 @@ void register_routes(coro_http_server &server, const std::vector<Item> &dataset,
         }
         text(response, ms);
       });
+  server.set_http_handler<POST>(
+      "/json",
+      [multi_buffer](coro_http_request &request,
+                     coro_http_response &response) -> Lazy<void> {
+        request.get_conn()->set_multi_buf(multi_buffer);
+        std::string chunks;
+        std::string_view body = request.get_body();
+        if (request.is_chunked()) {
+          chunks = co_await read_chunked_body(request);
+          body = chunks;
+        }
+        auto key = request.get_query_value("k");
+        uint32_t k = 0;
+        if (!key.empty()) {
+          const auto end = key.data() + key.size();
+          const auto [ptr, ec] = std::from_chars(key.data(), end, k);
+          if (ec != std::errc{} || ptr != end || k > 999999999) {
+            response.set_status(status_type::bad_request);
+            co_return;
+          }
+        }
+        response.add_header_span(json_headers);
+        bool valid = false;
+        response.set_buffered_content([&](std::string &output) {
+          valid = httparena::round_trip_json(body, k, output);
+        });
+        if (!valid) {
+          response.set_status_and_content(
+              status_type::bad_request, R"({"error":"Invalid JSON document"})");
+        }
+      });
   server.set_http_handler<GET>(
       "/json/:count",
       [&dataset, multi_buffer, gzip_level](coro_http_request &request,
@@ -380,6 +419,17 @@ int main() {
     }
     const auto threads = worker_count();
     coro_http_server server(threads, 8080);
+    // Give connection churn enough accept slots even on a small CPU set.
+    auto depth = std::max<size_t>(8, 256 / threads);
+    if (const auto *configured = std::getenv("CINATRA_ACCEPT_DEPTH")) {
+      auto value = number(configured);
+      if (value < 1 || value > 1024) {
+        throw std::runtime_error(
+            "CINATRA_ACCEPT_DEPTH must be between 1 and 1024");
+      }
+      depth = static_cast<size_t>(value);
+    }
+    server.set_accept_depth(depth);
     register_routes(server, dataset);
     std::unique_ptr<coro_http_server> tls;
     const auto *cert_env = std::getenv("TLS_CERT");

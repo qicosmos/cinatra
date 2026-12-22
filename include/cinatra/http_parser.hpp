@@ -2,10 +2,12 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "cinatra/utils.hpp"
 #include "cinatra_log_wrapper.hpp"
@@ -131,12 +133,13 @@ class http_parser {
   int parse_response(const char *data, size_t size, int last_len) {
     int minor_version;
 
-    num_headers_ = CINATRA_MAX_HTTP_HEADER_FIELD_SIZE;
     const char *msg;
     size_t msg_len;
-    header_len_ = cinatra::detail::phr_parse_response(
-        data, size, &minor_version, &status_, &msg, &msg_len, headers_.data(),
-        &num_headers_, last_len);
+    header_len_ = parse_with_headers([&](http_header *headers) {
+      return detail::phr_parse_response(data, size, &minor_version, &status_,
+                                        &msg, &msg_len, headers, &num_headers_,
+                                        last_len);
+    });
     msg_ = {msg, msg_len};
     parse_body_len();
     if (header_len_ < 0) [[unlikely]] {
@@ -151,18 +154,18 @@ class http_parser {
   int parse_request(const char *data, size_t size, int last_len) {
     int minor_version;
 
-    num_headers_ = CINATRA_MAX_HTTP_HEADER_FIELD_SIZE;
-
     const char *method;
     size_t method_len;
     const char *url;
     size_t url_len;
 
     bool has_query{};
-    header_len_ = detail::phr_parse_request(
-        data, size, &method, &method_len, &url, &url_len, &minor_version,
-        headers_.data(), &num_headers_, last_len, has_connection_, has_close_,
-        has_upgrade_, has_query);
+    header_len_ = parse_with_headers([&](http_header *headers) {
+      return detail::phr_parse_request(data, size, &method, &method_len, &url,
+                                       &url_len, &minor_version, headers,
+                                       &num_headers_, last_len, has_connection_,
+                                       has_close_, has_upgrade_, has_query);
+    });
 
     if (header_len_ < 0) [[unlikely]] {
       CINATRA_LOG_WARNING << "parse http head failed";
@@ -186,6 +189,7 @@ class http_parser {
     full_url_ = url_;
     if (parameter_count_ != 0 || parameter_limit_exceeded_) {
       queries_.clear();
+      inline_count_ = 0;
       parameter_count_ = 0;
       parameter_limit_exceeded_ = false;
     }
@@ -209,20 +213,54 @@ class http_parser {
   bool has_upgrade() { return has_upgrade_; }
 
   std::string_view get_header_value(std::string_view key) const {
+    const auto *headers =
+        extended_headers_.empty() ? headers_.data() : extended_headers_.data();
     for (size_t i = 0; i < num_headers_; i++) {
-      if (detail::http_header_name_equal(headers_[i].name, key))
-        return headers_[i].value;
+      if (detail::http_header_name_equal(headers[i].name, key))
+        return headers[i].value;
     }
     return {};
   }
 
-  const auto &queries() const { return queries_; }
+  // The existing map API returns a stable reference. Only build an index
+  // for a short query if someone actually asks for the map.
+  const auto &queries() const {
+    std::lock_guard guard(query_lock_.mutex);
+    index_inline_queries();
+    // A caller may keep the reference and then append form fields, even
+    // when the original URL had no query. Keep updating this same map.
+    map_exposed_ = true;
+    return queries_;
+  }
+
+  template <typename Visitor>
+  void for_each_query(Visitor &&visit) const {
+    if (inline_count_) {
+      for (size_t i = 0; i < inline_count_; ++i) {
+        const auto &[key, value] = inline_queries_[i];
+        visit(key, value);
+      }
+    }
+    else {
+      for (const auto &[key, value] : queries_) {
+        visit(key, value);
+      }
+    }
+  }
 
   bool parameter_limit_exceeded() const { return parameter_limit_exceeded_; }
 
   std::string_view full_url() { return full_url_; }
 
   std::string_view get_query_value(std::string_view key) {
+    if (inline_count_) {
+      for (size_t i = 0; i < inline_count_; ++i) {
+        if (inline_queries_[i].first == key) {
+          return inline_queries_[i].second;
+        }
+      }
+      return {};
+    }
     if (auto it = queries_.find(key); it != queries_.end()) {
       return it->second;
     }
@@ -305,7 +343,9 @@ class http_parser {
   std::string_view url() const { return url_; }
 
   std::span<http_header> get_headers() {
-    return {headers_.data(), num_headers_};
+    return {
+        extended_headers_.empty() ? headers_.data() : extended_headers_.data(),
+        num_headers_};
   }
 
   void parse_query(std::string_view str) {
@@ -345,7 +385,7 @@ class http_parser {
         return;
       }
       ++parameter_count_;
-      queries_.emplace(key, val);
+      add_query(key, val);
 
       if (end == std::string_view::npos) {
         break;
@@ -355,6 +395,52 @@ class http_parser {
   }
 
  private:
+  void index_inline_queries() const {
+    if (queries_.size() < inline_count_) {
+      queries_.insert(inline_queries_.begin(),
+                      inline_queries_.begin() + inline_count_);
+    }
+  }
+
+  void add_query(std::string_view key, std::string_view value) {
+    // Count every input field against the limit, but expose only the
+    // first occurrence of each key, just as unordered_map::emplace does.
+    if (!map_exposed_ && queries_.empty()) {
+      for (size_t i = 0; i < inline_count_; ++i) {
+        if (inline_queries_[i].first == key) {
+          return;
+        }
+      }
+      if (inline_count_ < inline_queries_.size()) {
+        inline_queries_[inline_count_++] = {key, value};
+        return;
+      }
+    }
+    if (inline_count_) {
+      index_inline_queries();
+      inline_count_ = 0;
+    }
+    queries_.emplace(key, value);
+  }
+
+  // Keep common headers inline. Pico reports a full destination as -1 with
+  // the number of slots exhausted. Retry at most once per parser, retaining
+  // the original field limit and a contiguous span for callers.
+  template <typename Parse>
+  int parse_with_headers(Parse parse) {
+    if (extended_headers_.empty()) {
+      num_headers_ = headers_.size();
+      int result = parse(headers_.data());
+      if (result != -1 || num_headers_ != headers_.size() ||
+          headers_.size() == CINATRA_MAX_HTTP_HEADER_FIELD_SIZE) {
+        return result;
+      }
+      extended_headers_.resize(CINATRA_MAX_HTTP_HEADER_FIELD_SIZE);
+    }
+    num_headers_ = extended_headers_.size();
+    return parse(extended_headers_.data());
+  }
+
   void output_error() {
     CINATRA_LOG_ERROR << "the field of http head is out of max limit "
                       << CINATRA_MAX_HTTP_HEADER_FIELD_SIZE
@@ -371,13 +457,28 @@ class http_parser {
   bool has_connection_{};
   bool has_close_{};
   bool has_upgrade_{};
-  std::array<http_header, CINATRA_MAX_HTTP_HEADER_FIELD_SIZE> headers_;
+  static constexpr size_t inline_fields =
+      (std::min<size_t>)(4, CINATRA_MAX_HTTP_HEADER_FIELD_SIZE);
+  std::array<http_header, inline_fields> headers_;
+  std::vector<http_header> extended_headers_;
   std::string_view method_;
   std::string_view url_;
   std::string_view full_url_;
-  std::unordered_map<std::string_view, std::string_view, secure_string_hash>
+  // Each parser copy has its own lock for concurrent const map access.
+  struct query_lock {
+    query_lock() = default;
+    query_lock(const query_lock &) noexcept {}
+    query_lock &operator=(const query_lock &) noexcept { return *this; }
+    std::mutex mutex;
+  };
+  mutable query_lock query_lock_;
+  mutable std::unordered_map<std::string_view, std::string_view,
+                             secure_string_hash>
       queries_;
+  std::array<std::pair<std::string_view, std::string_view>, 2> inline_queries_;
+  size_t inline_count_ = 0;
   size_t parameter_count_ = 0;
   bool parameter_limit_exceeded_ = false;
+  mutable bool map_exposed_ = false;
 };
 }  // namespace cinatra

@@ -235,6 +235,9 @@ class coro_http_response {
         (client_encoding_type.empty() ||
          client_encoding_type.find("gzip") != std::string_view::npos)) {
       std::string encoded;
+      if (content_.empty()) {
+        encoded.swap(content_);
+      }
       if (!gzip_codec::compress(writer, encoded, gzip_level)) {
         set_status_and_content(status_type::internal_server_error,
                                "gzip compress error");

@@ -33,6 +33,13 @@ endif()
 
 add_test(NAME ${project_name} COMMAND test_cinatra)
 
+if(BUILD_HTTPARENA)
+    add_executable(test_httparena_json test_httparena_json.cpp main.cpp)
+    target_include_directories(test_httparena_json PRIVATE
+        ${cinatra_SOURCE_DIR}/iguana ${cinatra_SOURCE_DIR}/benchmark/httparena)
+    add_test(NAME test_httparena_json COMMAND test_httparena_json)
+endif()
+
 add_executable(test_http_pipeline test_http_pipeline.cpp main.cpp)
 target_compile_definitions(test_http_pipeline PRIVATE ASYNC_SIMPLE_HAS_NOT_AIO)
 if (ENABLE_SSL)
@@ -96,6 +103,9 @@ endif ()
 if (ZLIB_FOUND)
     target_link_libraries(test_gzip_stream PRIVATE ${ZLIB_LIBRARIES})
 endif ()
+if(TARGET httparena_isal AND CINATRA_ENABLE_LIBDEFLATE)
+    target_link_libraries(test_gzip_stream PRIVATE httparena_isal)
+endif()
 add_test(NAME test_gzip_stream COMMAND test_gzip_stream)
 set_tests_properties(test_gzip_stream PROPERTIES TIMEOUT 30)
 
