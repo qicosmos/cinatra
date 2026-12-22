@@ -61,47 +61,6 @@ void async_write(Socket &socket, asio::mutable_buffer &buffer,
 }
 }  // namespace asio
 
-#include "cinatra/http_header_matcher.hpp"
-#include "cinatra/ylt/coro_io/coro_io.hpp"
-
-namespace websocket_test_io {
-inline thread_local std::string *initial_read = nullptr;
-}
-
-// Fix the upgrade read's contents without depending on packet boundaries.
-namespace coro_io {
-template <typename Socket, typename Match>
-async_simple::coro::Lazy<std::pair<std::error_code, size_t>>
-controlled_upgrade_read(Socket &socket, asio::streambuf &buffer,
-                        Match matcher) {
-  auto *initial = websocket_test_io::initial_read;
-  if (initial && !initial->empty()) {
-    buffer.sputn(initial->data(), initial->size());
-    initial->clear();
-    auto buffers = buffer.data();
-    auto begin = asio::buffers_begin(buffers);
-    auto match = matcher(begin, asio::buffers_end(buffers));
-    if (match.second) {
-      co_return std::make_pair(std::error_code{}, size_t(match.first - begin));
-    }
-  }
-  co_return co_await coro_io::async_read_until<Socket, asio::streambuf, Match>(
-      socket, buffer, matcher);
-}
-template <typename Socket>
-async_simple::coro::Lazy<std::pair<std::error_code, size_t>> async_read_until(
-    Socket &socket, asio::streambuf &buffer,
-    cinatra::detail::http_header_matcher matcher) {
-  return controlled_upgrade_read(socket, buffer, matcher);
-}
-template <typename Socket>
-async_simple::coro::Lazy<std::pair<std::error_code, size_t>> async_read_until(
-    Socket &socket, asio::streambuf &buffer,
-    cinatra::detail::bounded_http_header_matcher matcher) {
-  return controlled_upgrade_read(socket, buffer, matcher);
-}
-}  // namespace coro_io
-
 #include "cinatra/coro_http_client.hpp"
 #include "cinatra/coro_http_server.hpp"
 #include "doctest/doctest.h"
@@ -182,13 +141,14 @@ struct websocket_test {
         "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n" +
         frames;
-    websocket_test_io::initial_read = &initial;
+    // Inject the exact upgrade and prefetched frames before any socket read.
+    // Both the first-read path and read_until see the same input.
+    auto &prefetched = connection->header_buffer_for_test();
+    REQUIRE(prefetched.sputn(initial.data(), initial.size()) ==
+            static_cast<std::streamsize>(initial.size()));
     websocket_test_io::writes = &writes;
-    struct reset_read {
-      ~reset_read() {
-        websocket_test_io::initial_read = nullptr;
-        websocket_test_io::writes = nullptr;
-      }
+    struct reset_write {
+      ~reset_write() { websocket_test_io::writes = nullptr; }
     } reset;
     bool client_done = false;
     bool server_done = false;
@@ -252,7 +212,7 @@ struct websocket_test {
       finish();
     });
     context.run();
-    CHECK(initial.empty());
+    CHECK(prefetched.size() == 0);
     CHECK_FALSE(timed_out);
     CHECK(client_done);
     CHECK(server_done);

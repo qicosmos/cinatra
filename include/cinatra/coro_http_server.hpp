@@ -953,15 +953,16 @@ class coro_http_server {
         connections_.emplace(conn_id, conn);
       }
 
-      start_one(conn).via(conn->get_executor()).detach();
+      // The completion owns the connection even if shutdown removes it
+      // from the map. Keep its executor alive through off-thread work.
+      conn->start().via(executor).start(
+          [conn, work = asio::make_work_guard(executor->get_asio_executor())](
+              auto &&result) {
+            if (result.hasError()) {
+              std::rethrow_exception(result.getException());
+            }
+          });
     }
-  }
-
-  async_simple::coro::Lazy<void> start_one(
-      std::shared_ptr<coro_http_connection> conn) noexcept {
-    // A handler awaiting off-thread work must keep the socket executor running.
-    auto work = asio::make_work_guard(conn->tcp_socket().get_executor());
-    co_await conn->start();
   }
 
   void close_acceptors_async() {

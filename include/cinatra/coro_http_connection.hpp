@@ -120,8 +120,6 @@ class coro_http_connection
 #ifdef CINATRA_ENABLE_SSL
     bool has_shake = false;
 #endif
-    std::chrono::system_clock::time_point start{};
-    std::chrono::system_clock::time_point mid{};
 #if defined(CINATRA_ENABLE_SSL) && defined(CINATRA_TLS_BUFFERING)
     const bool use_tls_buffering = use_ssl_;
 #else
@@ -147,9 +145,26 @@ class coro_http_connection
       }
 #endif
       bool header_too_large = false;
-      auto [ec, size] = co_await async_read_until(
-          head_buf_, detail::bounded_http_header_matcher{
-                         &head_buf_, max_http_header_size_, &header_too_large});
+      detail::bounded_http_header_matcher matcher{
+          &head_buf_, max_http_header_size_, &header_too_large};
+      std::error_code ec;
+      size_t size = 0;
+      if (plain_socket() && head_buf_.size() == 0) {
+        // Read into the streambuf's existing storage. A short request needs
+        // neither the dynamic-buffer growth nor the nested read_until frame.
+        set_last_time();
+        coro_io::callback_awaitor<std::pair<std::error_code, size_t>> read;
+        std::tie(ec, size) = co_await read.await_resume([&](auto handler) {
+          socket_.async_read_some(head_buf_.prepare(head_buf_.capacity()),
+                                  [handler](std::error_code error, size_t n) {
+                                    handler.set_value_then_resume(error, n);
+                                  });
+        });
+        head_buf_.commit(size);
+      }
+      if (!ec && !match_buffered_header(matcher, size)) {
+        std::tie(ec, size) = co_await async_read_until(head_buf_, matcher);
+      }
       if (header_too_large || ec == asio::error::not_found) {
         CINATRA_LOG_WARNING << "http header too large (> "
                             << max_http_header_size_ << " bytes)";
@@ -278,96 +293,21 @@ class coro_http_connection
         }
       }
 
-      if (auto handler = router_.get_handler(key); handler) {
+      if (auto handler = router_.get_handler(key)) {
         router_.route(handler, request_, response_, key);
       }
+      else if (auto coro_handler = router_.get_coro_handler(key)) {
+        co_await router_.route_coro(coro_handler, request_, response_, key);
+      }
       else {
-        if (auto coro_handler = router_.get_coro_handler(key); coro_handler) {
-          co_await router_.route_coro(coro_handler, request_, response_, key);
+        // A coroutine lambda may refer to its own captures until it returns.
+        // Keep the selected callable alive across suspension.
+        coro_handler_type selected;
+        if (!route_radix(selected)) {
+          co_await route_fallback(key);
         }
-        else {
-          bool is_exist = false;
-          bool is_coro_exist = false;
-          bool is_matched_regex_router = false;
-          std::function<void(coro_http_request & req,
-                             coro_http_response & resp)>
-              handler;
-          std::string method_str{parser_.method()};
-          std::string url_path = method_str;
-          url_path.append(" ").append(parser_.url());
-          is_exist = router_.get_router_tree()->get(url_path, method_str,
-                                                    request_.params_, handler);
-          if (is_exist) {
-            if (handler) {
-              (handler)(request_, response_);
-            }
-            else {
-              response_.set_status(status_type::not_found);
-            }
-          }
-          else {
-            std::function<async_simple::coro::Lazy<void>(
-                coro_http_request & req, coro_http_response & resp)>
-                coro_handler;
-
-            is_coro_exist = router_.get_coro_router_tree()->get_coro(
-                url_path, method_str, request_.params_, coro_handler);
-
-            if (is_coro_exist) {
-              if (coro_handler) {
-                co_await coro_handler(request_, response_);
-              }
-              else {
-                response_.set_status(status_type::not_found);
-              }
-            }
-            else {
-              // coro regex router
-              auto coro_regex_handlers = router_.get_coro_regex_handlers();
-              if (coro_regex_handlers.size() != 0) {
-                for (auto &pair : coro_regex_handlers) {
-                  std::string coro_regex_key{key};
-
-                  if (std::regex_match(coro_regex_key, request_.matches_,
-                                       std::get<0>(pair))) {
-                    auto coro_handler = std::get<1>(pair);
-                    if (coro_handler) {
-                      co_await coro_handler(request_, response_);
-                      is_matched_regex_router = true;
-                    }
-                  }
-                }
-              }
-              // regex router
-              if (!is_matched_regex_router) {
-                auto regex_handlers = router_.get_regex_handlers();
-                if (regex_handlers.size() != 0) {
-                  for (auto &pair : regex_handlers) {
-                    std::string regex_key{key};
-                    if (std::regex_match(regex_key, request_.matches_,
-                                         std::get<0>(pair))) {
-                      auto handler = std::get<1>(pair);
-                      if (handler) {
-                        (handler)(request_, response_);
-                        is_matched_regex_router = true;
-                      }
-                    }
-                  }
-                }
-              }
-              // radix route -> radix coro route -> regex coro -> regex ->
-              // default -> not found
-              if (!is_matched_regex_router) {
-                if (default_handler_) {
-                  co_await default_handler_(request_, response_);
-                }
-                else {
-                  // not found
-                  response_.set_status(status_type::not_found);
-                }
-              }
-            }
-          }
+        else if (selected) {
+          co_await selected(request_, response_);
         }
       }
 
@@ -399,7 +339,10 @@ class coro_http_connection
         }
         else {
           handle_session_for_response();
-          co_await reply();
+          prepare_reply();
+          if (!try_write_reply()) {
+            co_await reply(false);
+          }
         }
       }
 
@@ -432,23 +375,13 @@ class coro_http_connection
   async_simple::coro::Lazy<bool> reply(bool need_to_bufffer = true) {
     std::error_code ec;
     size_t size;
+    if (need_to_bufffer) {
+      prepare_reply();
+    }
     if (multi_buf_) {
-      if (need_to_bufffer) {
-        // Allocate descriptors only for connections using scatter/gather.
-        buffers_.reserve(16);
-        // chunk_size_str_ owns the compact header until this write completes.
-        response_.to_buffers_for_write(buffers_, chunk_size_str_);
-      }
       std::tie(ec, size) = co_await async_write(buffers_);
     }
     else {
-      if (need_to_bufffer) {
-        // Leave room for a short reply and its headers on the first write.
-        if (resp_str_.capacity() < 128) {
-          resp_str_.reserve(128);
-        }
-        response_.build_resp_str(resp_str_);
-      }
       std::tie(ec, size) = co_await async_write(asio::buffer(resp_str_));
     }
 
@@ -497,6 +430,8 @@ class coro_http_connection
   }
 
 #ifdef INJECT_FOR_HTTP_SEVER_TEST
+  asio::streambuf &header_buffer_for_test() { return head_buf_; }
+
   void set_write_failed_forever(bool r) { write_failed_forever_ = r; }
 
   void set_read_failed_forever(bool r) { read_failed_forever_ = r; }
@@ -604,6 +539,39 @@ class coro_http_connection
     multipart_end.append(response_.get_boundary()).append("--").append(CRCF);
     auto [ec, _] = co_await async_write(asio::buffer(multipart_end));
     co_return !ec;
+  }
+
+  // On the connection executor, consume one complete buffered chunk.
+  // A false result leaves all bytes and the result untouched for read_chunked.
+  // As with read_chunked, copy the view before the next read.
+  bool try_read_chunked(chunked_result &result) {
+    auto &buffer =
+        chunked_buf_ && chunked_buf_->size() ? *chunked_buf_ : head_buf_;
+    const auto bytes = buffer.data();
+    std::string_view input(static_cast<const char *>(bytes.data()),
+                           bytes.size());
+    const auto line = input.find(CRCF);
+    if (line == std::string_view::npos) {
+      return false;
+    }
+    size_t size;
+    const auto end = input.data() + line;
+    const auto [ptr, ec] = std::from_chars(input.data(), end, size, 16);
+    if (ec != std::errc{} || ptr != end) {
+      return false;
+    }
+    input.remove_prefix(line + CRCF.size());
+    if (size > input.size() || !input.substr(size).starts_with(CRCF)) {
+      return false;
+    }
+    // Leave trailers and any bytes following the last chunk to the stream
+    // reader, which owns the end-of-body policy.
+    if (size == 0 && input.size() != CRCF.size()) {
+      return false;
+    }
+    result = {{}, size == 0, input.substr(0, size)};
+    buffer.consume(line + CRCF.size() + size + CRCF.size());
+    return true;
   }
 
   async_simple::coro::Lazy<chunked_result> read_chunked() {
@@ -1063,6 +1031,147 @@ class coro_http_connection
     co_return std::error_code{};
   }
 
+  bool match_buffered_header(detail::bounded_http_header_matcher matcher,
+                             size_t &size) const {
+    auto data = head_buf_.data();
+    auto begin = asio::buffers_begin(data);
+    auto [end, complete] = matcher(begin, asio::buffers_end(data));
+    if (complete) {
+      size = static_cast<size_t>(end - begin);
+    }
+    return complete;
+  }
+
+  bool plain_socket() const noexcept {
+#ifdef CINATRA_ENABLE_SSL
+    if (use_ssl_) {
+      return false;
+    }
+#endif
+    return true;
+  }
+
+  // Keep route matching temporaries out of the per-connection coroutine.
+  using coro_handler_type = std::function<async_simple::coro::Lazy<void>(
+      coro_http_request &, coro_http_response &)>;
+
+  bool route_radix(coro_handler_type &async_handler) {
+    const auto method = parser_.method();
+    std::string path(method);
+    path.append(" ").append(parser_.url());
+    std::function<void(coro_http_request &, coro_http_response &)> handler;
+    if (router_.get_router_tree()->get(path, method, request_.params_,
+                                       handler)) {
+      if (handler) {
+        handler(request_, response_);
+      }
+      else {
+        response_.set_status(status_type::not_found);
+      }
+      return true;
+    }
+    if (!router_.get_coro_router_tree()->get_coro(
+            path, method, request_.params_, async_handler)) {
+      return false;
+    }
+    if (!async_handler) {
+      response_.set_status(status_type::not_found);
+    }
+    return true;
+  }
+
+  async_simple::coro::Lazy<void> route_fallback(std::string_view key) {
+    bool matched = false;
+    std::string path(key);
+    auto coro_routes = router_.get_coro_regex_handlers();
+    for (auto &entry : coro_routes) {
+      if (std::regex_match(path, request_.matches_, std::get<0>(entry))) {
+        if (auto handler = std::get<1>(entry)) {
+          co_await handler(request_, response_);
+          matched = true;
+        }
+      }
+    }
+    if (!matched) {
+      auto routes = router_.get_regex_handlers();
+      for (auto &entry : routes) {
+        if (std::regex_match(path, request_.matches_, std::get<0>(entry))) {
+          if (auto handler = std::get<1>(entry)) {
+            handler(request_, response_);
+            matched = true;
+          }
+        }
+      }
+    }
+    if (!matched) {
+      if (default_handler_) {
+        co_await default_handler_(request_, response_);
+      }
+      else {
+        response_.set_status(status_type::not_found);
+      }
+    }
+  }
+
+  void prepare_reply() {
+    if (multi_buf_) {
+      // chunk_size_str_ owns the compact header until the write completes.
+      buffers_.reserve(16);
+      response_.to_buffers_for_write(buffers_, chunk_size_str_);
+    }
+    else {
+      if (resp_str_.capacity() < 128) {
+        resp_str_.reserve(128);
+      }
+      response_.build_resp_str(resp_str_);
+    }
+  }
+
+  // Called only by the connection loop on the socket executor. Keep the
+  // caller's asynchronous reply path for TLS and for large or blocked writes.
+  bool try_write_reply() {
+#ifdef INJECT_FOR_HTTP_SEVER_TEST
+    if (write_failed_forever_) {
+      return false;
+    }
+#endif
+    if (multi_buf_ || !plain_socket() ||
+        resp_str_.size() > optimistic_write_limit) {
+      return false;
+    }
+    set_last_time();
+    std::error_code ec;
+    auto n = write_now(asio::buffer(resp_str_), ec);
+    if (ec) {
+      CINATRA_LOG_ERROR << "async_write error: " << ec.message();
+      close();
+      return true;
+    }
+    if (n == resp_str_.size()) {
+      return true;
+    }
+    // The fallback sends exactly the unsent suffix, owned by the connection.
+    resp_str_.erase(0, n);
+    return false;
+  }
+
+  static constexpr size_t optimistic_write_limit = 4 * 1024;
+
+  template <typename Buffers>
+  size_t write_now(const Buffers &buffers, std::error_code &ec) {
+    if (!socket_.non_blocking()) {
+      socket_.non_blocking(true, ec);
+      if (ec) {
+        return 0;
+      }
+    }
+    auto written = socket_.write_some(buffers, ec);
+    if (ec == asio::error::would_block || ec == asio::error::try_again) {
+      ec.clear();
+    }
+    return written;
+  }
+
   // Own temporary buffer sequences while retaining references to lvalues.
   template <typename AsioBuffer>
   async_simple::coro::Lazy<std::pair<std::error_code, size_t>>
@@ -1076,7 +1185,6 @@ class coro_http_connection
       }
       co_return std::pair{ec, size_t{0}};
     }
-    constexpr size_t optimistic_write_limit = 4 * 1024;
     if (size > optimistic_write_limit) {
       coro_io::callback_awaitor<std::pair<std::error_code, size_t>> awaitor;
       co_return co_await awaitor.await_resume([&](auto handler) {
@@ -1085,19 +1193,9 @@ class coro_http_connection
         });
       });
     }
-    if (!socket_.non_blocking()) {
-      socket_.non_blocking(true, ec);
-      if (ec) {
-        co_return std::pair{ec, size_t{0}};
-      }
-    }
-
-    auto written = socket_.write_some(buffer, ec);
-    if (ec && ec != asio::error::would_block && ec != asio::error::try_again) {
+    auto written = write_now(buffer, ec);
+    if (ec || written == size) {
       co_return std::pair{ec, written};
-    }
-    if (written == size) {
-      co_return std::pair{std::error_code{}, written};
     }
 
     co_return co_await async_write_remaining(buffer, written);

@@ -186,7 +186,10 @@ delay_sleep sleep_on_thread_timer(std::chrono::steady_clock::duration delay,
 Lazy<std::string> read_chunked_body(coro_http_request &request) {
   std::string body;
   while (true) {
-    auto chunk = co_await request.get_conn()->read_chunked();
+    chunked_result chunk;
+    if (!request.get_conn()->try_read_chunked(chunk)) {
+      chunk = co_await request.get_conn()->read_chunked();
+    }
     if (chunk.ec) {
       throw std::system_error(chunk.ec);
     }
