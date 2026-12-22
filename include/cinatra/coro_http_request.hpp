@@ -120,6 +120,13 @@ class coro_http_request {
 
   const auto &get_queries() const { return parser_.queries(); }
 
+  // Visit each distinct query/form name and its first value in unspecified
+  // order.
+  template <typename Visitor>
+  void for_each_query(Visitor &&visit) const {
+    parser_.for_each_query(std::forward<Visitor>(visit));
+  }
+
   std::string_view full_url() { return parser_.full_url(); }
 
   void set_body(std::string &body) { set_body_view(body); }

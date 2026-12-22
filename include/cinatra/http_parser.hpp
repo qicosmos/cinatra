@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -188,6 +189,7 @@ class http_parser {
     full_url_ = url_;
     if (parameter_count_ != 0 || parameter_limit_exceeded_) {
       queries_.clear();
+      inline_count_ = 0;
       parameter_count_ = 0;
       parameter_limit_exceeded_ = false;
     }
@@ -220,13 +222,45 @@ class http_parser {
     return {};
   }
 
-  const auto &queries() const { return queries_; }
+  // The existing map API returns a stable reference. Only build an index
+  // for a short query if someone actually asks for the map.
+  const auto &queries() const {
+    std::lock_guard guard(query_lock_.mutex);
+    index_inline_queries();
+    // A caller may keep the reference and then append form fields, even
+    // when the original URL had no query. Keep updating this same map.
+    map_exposed_ = true;
+    return queries_;
+  }
+
+  template <typename Visitor>
+  void for_each_query(Visitor &&visit) const {
+    if (inline_count_) {
+      for (size_t i = 0; i < inline_count_; ++i) {
+        const auto &[key, value] = inline_queries_[i];
+        visit(key, value);
+      }
+    }
+    else {
+      for (const auto &[key, value] : queries_) {
+        visit(key, value);
+      }
+    }
+  }
 
   bool parameter_limit_exceeded() const { return parameter_limit_exceeded_; }
 
   std::string_view full_url() { return full_url_; }
 
   std::string_view get_query_value(std::string_view key) {
+    if (inline_count_) {
+      for (size_t i = 0; i < inline_count_; ++i) {
+        if (inline_queries_[i].first == key) {
+          return inline_queries_[i].second;
+        }
+      }
+      return {};
+    }
     if (auto it = queries_.find(key); it != queries_.end()) {
       return it->second;
     }
@@ -351,7 +385,7 @@ class http_parser {
         return;
       }
       ++parameter_count_;
-      queries_.emplace(key, val);
+      add_query(key, val);
 
       if (end == std::string_view::npos) {
         break;
@@ -361,6 +395,34 @@ class http_parser {
   }
 
  private:
+  void index_inline_queries() const {
+    if (queries_.size() < inline_count_) {
+      queries_.insert(inline_queries_.begin(),
+                      inline_queries_.begin() + inline_count_);
+    }
+  }
+
+  void add_query(std::string_view key, std::string_view value) {
+    // Count every input field against the limit, but expose only the
+    // first occurrence of each key, just as unordered_map::emplace does.
+    if (!map_exposed_ && queries_.empty()) {
+      for (size_t i = 0; i < inline_count_; ++i) {
+        if (inline_queries_[i].first == key) {
+          return;
+        }
+      }
+      if (inline_count_ < inline_queries_.size()) {
+        inline_queries_[inline_count_++] = {key, value};
+        return;
+      }
+    }
+    if (inline_count_) {
+      index_inline_queries();
+      inline_count_ = 0;
+    }
+    queries_.emplace(key, value);
+  }
+
   // Keep common headers inline. Pico reports a full destination as -1 with
   // the number of slots exhausted. Retry at most once per parser, retaining
   // the original field limit and a contiguous span for callers.
@@ -402,9 +464,21 @@ class http_parser {
   std::string_view method_;
   std::string_view url_;
   std::string_view full_url_;
-  std::unordered_map<std::string_view, std::string_view, secure_string_hash>
+  // Each parser copy has its own lock for concurrent const map access.
+  struct query_lock {
+    query_lock() = default;
+    query_lock(const query_lock &) noexcept {}
+    query_lock &operator=(const query_lock &) noexcept { return *this; }
+    std::mutex mutex;
+  };
+  mutable query_lock query_lock_;
+  mutable std::unordered_map<std::string_view, std::string_view,
+                             secure_string_hash>
       queries_;
+  std::array<std::pair<std::string_view, std::string_view>, 2> inline_queries_;
+  size_t inline_count_ = 0;
   size_t parameter_count_ = 0;
   bool parameter_limit_exceeded_ = false;
+  mutable bool map_exposed_ = false;
 };
 }  // namespace cinatra

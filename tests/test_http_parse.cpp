@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cstdint>
+#include <future>
+#include <map>
 
 #include "cinatra/coro_http_server.hpp"
 #include "cinatra/http_header_matcher.hpp"
@@ -291,6 +293,73 @@ TEST_CASE("header storage grows without changing order or the field limit") {
     CHECK(response.body_len() == 12);
     CHECK(response.get_headers().size() == 5);
   }
+}
+
+TEST_CASE("a query map reference follows appended form fields") {
+  http_parser parser;
+  const auto &map = parser.queries();
+  CHECK(map.empty());
+  parser.parse_query("a=one&b=two");
+  REQUIRE(map.size() == 2);
+  CHECK(map.at("b") == "two");
+}
+
+TEST_CASE(
+    "small queries preserve first values across indexing and form fields") {
+  http_parser parser;
+  coro_http_request request(parser, nullptr);
+  auto read = [&](std::string_view input) {
+    REQUIRE(parser.parse_request(input.data(), input.size(), 0) > 0);
+  };
+  auto fields = [&] {
+    std::map<std::string_view, std::string_view> result;
+    request.for_each_query([&](auto name, auto value) {
+      CHECK(result.emplace(name, value).second);
+    });
+    return result;
+  };
+  read("POST /?a=one&b=&a=two&&=ignored HTTP/1.1\r\nHost: local\r\n\r\n");
+  REQUIRE(fields().size() == 2);
+  CHECK(request.get_query_value("a") == "one");
+  CHECK(fields().at("b").empty());
+  CHECK(request.get_query_value("unknown").empty());
+
+  SUBCASE("append after reading the map") {
+    const auto &map = request.get_queries();
+    CHECK(map.size() == 2);
+    parser.parse_query("a=three&c=4");
+    REQUIRE(map.size() == 3);
+    CHECK(map.at("a") == "one");
+    CHECK(map.at("c") == "4");
+  }
+  SUBCASE("grow directly") {
+    parser.parse_query("b=new&c=4&d=5");
+    CHECK(fields().at("b").empty());
+    CHECK(fields().at("c") == "4");
+    CHECK(request.get_queries().at("d") == "5");
+  }
+  SUBCASE("concurrent read-only access") {
+    std::promise<void> release;
+    auto go = release.get_future().share();
+    auto check = [&] {
+      go.wait();
+      const auto &map = request.get_queries();
+      return map.size() == 2 && map.at("a") == "one";
+    };
+    auto a = std::async(std::launch::async, check);
+    auto b = std::async(std::launch::async, check);
+    release.set_value();
+    CHECK(a.get());
+    CHECK(b.get());
+    auto copy = parser;
+    CHECK(copy.queries().at("a") == "one");
+  }
+  read("GET /?key=last HTTP/1.1\r\n\r\n");
+  REQUIRE(fields().size() == 1);
+  CHECK(fields().at("key") == "last");
+  read("GET / HTTP/1.1\r\n\r\n");
+  CHECK(fields().empty());
+  CHECK(request.get_queries().empty());
 }
 
 TEST_CASE("query and form fields are bounded") {
