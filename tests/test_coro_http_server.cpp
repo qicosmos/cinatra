@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -981,7 +982,18 @@ TEST_CASE("shutdown drains handlers awaiting off-thread work") {
     peer.read_some(asio::buffer(&byte, 1), ec);
   }
   CHECK(ec);
-  auto stopped_early = stopped.wait_for(100ms) == std::future_status::ready;
+  if (external) {
+    // The handler must be able to resume on its socket executor even after
+    // the server is gone. Release the worker only after destruction.
+    auto status = stopped.wait_for(2s);
+    CHECK(status == std::future_status::ready);
+    if (status == std::future_status::ready) {
+      server.reset();
+    }
+  }
+  else {
+    CHECK(stopped.wait_for(100ms) == std::future_status::timeout);
+  }
   work.reset();
   release.set_value();
   // This marker runs after the blocked worker callback has returned.
@@ -991,7 +1003,6 @@ TEST_CASE("shutdown drains handlers awaiting off-thread work") {
   worker_future.wait();
   stopped.get();
   io_thread.join();
-  CHECK((external || !stopped_early));
   CHECK(resumed_on_socket_executor);
   CHECK(connection.expired());
 }
@@ -1240,6 +1251,7 @@ TEST_CASE("use out context") {
   }
 
   server.stop();
+  CHECK(server.connection_count() == 0);
 
   work.reset();
   thd.join();
@@ -1727,6 +1739,298 @@ TEST_CASE("check connecton timeout") {
   std::this_thread::sleep_for(std::chrono::seconds(1));
   CHECK(server.connection_count() == 0);
 }
+
+TEST_SUITE_BEGIN("server_shutdown");
+
+TEST_CASE("request_stop from an owned pool HTTP handler") {
+  for (size_t workers : {1, 3}) {
+    for (bool refresh : {false, true}) {
+      CAPTURE(workers);
+      CAPTURE(refresh);
+      std::promise<void> requested;
+      auto returned = requested.get_future();
+      coro_http_server server(workers, 0, "127.0.0.1", false);
+      if (refresh) {
+        server.set_cache_refresh_interval(1h);
+      }
+      server.set_http_handler<GET>(
+          "/", [&](coro_http_request &, coro_http_response &resp) {
+            resp.set_delay(true);
+            server.request_stop();
+            server.request_stop();
+            requested.set_value();
+          });
+
+      auto started = server.async_start();
+      REQUIRE(!server.get_errc());
+      asio::io_context client;
+      asio::ip::tcp::socket peer(client);
+      peer.connect({asio::ip::address_v4::loopback(), server.port()});
+      const std::string request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+      asio::write(peer, asio::buffer(request));
+
+      // The handler and all accept loops must finish without help from
+      // stop(). CTest bounds the entire suite, including the final join.
+      returned.wait();
+      started.wait();
+      CHECK(started.value() == asio::error::operation_aborted);
+      CHECK(server.connection_count() == 0);
+      server.stop();
+      server.stop();
+    }
+  }
+}
+
+TEST_CASE("request_stop before start is idempotent") {
+  coro_http_server server(1, 0, "127.0.0.1", false);
+  server.set_cache_refresh_interval(1h);
+  server.request_stop();
+  server.request_stop();
+  auto started = server.async_start();
+  REQUIRE(started.hasResult());
+  CHECK(started.value() == asio::error::operation_aborted);
+  server.stop();
+}
+
+TEST_CASE("stop on the only external io_context runner") {
+  bool listen = false;
+  bool refresh = false;
+  bool from_handler = false;
+  SUBCASE("pending cache timer") { refresh = true; }
+  SUBCASE("pending accept") { listen = true; }
+  SUBCASE("pending accept and cache timer") { listen = refresh = true; }
+  SUBCASE("inside an HTTP handler") { listen = refresh = from_handler = true; }
+
+  asio::io_context context;
+  auto server = std::make_unique<coro_http_server>(context, 0, "127.0.0.1");
+  std::promise<void> stopped;
+  auto done = stopped.get_future();
+  bool still_running = false;
+  auto stop = [&] {
+    server->stop();
+    server.reset();
+    asio::post(context, [&] {
+      still_running = true;
+    });
+    stopped.set_value();
+  };
+  if (refresh) {
+    server->set_cache_refresh_interval(1h);
+  }
+  if (from_handler) {
+    server->set_http_handler<GET>(
+        "/", [&](coro_http_request &, coro_http_response &resp) {
+          resp.set_delay(true);
+          stop();
+        });
+  }
+  std::optional<async_simple::Future<std::error_code>> started;
+  if (listen) {
+    started.emplace(server->async_start());
+    REQUIRE(!server->get_errc());
+  }
+  asio::ip::tcp::socket peer(context);
+  if (from_handler) {
+    peer.connect({asio::ip::address_v4::loopback(), server->port()});
+    std::string request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    asio::write(peer, asio::buffer(request));
+  }
+  else {
+    asio::post(context, stop);
+  }
+  std::thread runner([&] {
+    context.run();
+  });
+  // If stop() waits for its own executor, let a second runner drain the
+  // pending completions so the regression fails without hanging the suite.
+  const auto status = done.wait_for(2s);
+  if (status != std::future_status::ready) {
+    context.run();
+  }
+  runner.join();
+  CHECK(status == std::future_status::ready);
+  CHECK(still_running);
+  if (started) {
+    REQUIRE(started->hasResult());
+    CHECK(started->value() == asio::error::operation_aborted);
+  }
+}
+
+TEST_CASE("stop before start prevents opening a listener") {
+  asio::io_context context;
+  auto check = [](coro_http_server &server) {
+    server.stop();
+    auto started = server.async_start();
+    REQUIRE(started.hasResult());
+    CHECK(started.value() == asio::error::operation_aborted);
+    CHECK(server.port() == 0);
+  };
+  SUBCASE("external context") {
+    coro_http_server server(context, 0, "127.0.0.1");
+    check(server);
+  }
+  SUBCASE("owned pool") {
+    coro_http_server server(1, 0, "127.0.0.1", false);
+    check(server);
+  }
+}
+
+TEST_CASE("external listener destroyed before the first dispatch") {
+  asio::io_context context;
+  {
+    coro_http_server server(context, 0, "127.0.0.1");
+    auto started = server.async_start();
+    REQUIRE(!server.get_errc());
+    asio::ip::tcp::socket peer(context);
+    peer.connect({asio::ip::address_v4::loopback(), server.port()});
+    server.stop();
+    REQUIRE(started.hasResult());
+    CHECK(started.value() == asio::error::operation_aborted);
+    CHECK(server.connection_count() == 0);
+  }
+  CHECK(context.run() > 0);
+}
+
+#ifdef INJECT_FOR_HTTP_SEVER_TEST
+TEST_CASE("external listener failure completes the start future once") {
+  asio::io_context context;
+  coro_http_server server(context, 0, "127.0.0.1");
+  server.set_accept_exception(coro_http_server::accept_failure_mode::first);
+  auto started = server.async_start();
+  REQUIRE(started.hasResult());
+  CHECK(started.value() == std::make_error_code(std::errc::io_error));
+  server.stop();
+  CHECK(context.poll() == 0);
+}
+
+TEST_CASE("cache refresh worker completes after server destruction") {
+  asio::io_context context;
+  asio::io_context worker;
+  {
+    coro_http_server server(context, 0, "127.0.0.1");
+    server.set_cache_worker_for_test(worker);
+    server.set_cache_refresh_interval(0ms);
+    REQUIRE(context.run_one() == 1);
+  }
+  CHECK(worker.run() == 1);
+  context.restart();
+  CHECK(context.poll() == 0);
+}
+
+TEST_CASE("destroy server with queued check timer completion") {
+  asio::io_context context;
+  auto server = std::make_unique<coro_http_server>(context, 0, "127.0.0.1");
+  server->defer_check_timer_completion();
+  server->set_check_duration(0ms);
+  server->set_timeout_duration(1s);
+
+  // Run the actual expiry, leaving its successful handler queued. Destroy
+  // the server before the next dispatch, then verify it did not rearm.
+  REQUIRE(context.run_one() == 1);
+  server.reset();
+  CHECK(context.run_one() == 1);
+  CHECK(context.stopped());
+}
+#endif
+
+TEST_CASE("queued connection quit after external server destruction") {
+  asio::io_context context(1);
+  auto server = std::make_unique<coro_http_server>(context, 0, "127.0.0.1");
+  std::shared_ptr<coro_http_connection> conn;
+  server->set_http_handler<GET>(
+      "/", [&](coro_http_request &req, coro_http_response &resp) {
+        conn = req.get_conn()->shared_from_this();
+        resp.set_status_and_content(status_type::ok, "ok");
+      });
+
+  auto started = server->async_start();
+  REQUIRE(!server->get_errc());
+  std::thread runner([&] {
+    context.run();
+  });
+  coro_http_client client;
+  auto result =
+      client.get("http://127.0.0.1:" + std::to_string(server->port()) + "/");
+  // Pause dispatch before stop() queues close(false). No other thread
+  // will run the context until we restart it after destruction.
+  context.stop();
+  runner.join();
+  server->stop();
+  CHECK(result.status == 200);
+  REQUIRE(started.hasResult());
+  CHECK(started.value() == asio::error::operation_aborted);
+  CHECK(server->connection_count() == 0);
+  REQUIRE(conn);
+  REQUIRE_FALSE(conn->has_closed());
+
+  // Queue a close that does invoke the quit callback, then release the
+  // server and our last connection reference before dispatching it.
+  std::weak_ptr<coro_http_connection> pending = conn;
+  conn->close();
+  conn.reset();
+  server.reset();
+  CHECK_FALSE(pending.expired());
+  context.restart();
+  context.run();
+  CHECK(pending.expired());
+}
+
+TEST_CASE("destroy connection without explicit close") {
+  asio::io_context context;
+  coro_io::ExecutorWrapper<> executor(context.get_executor());
+  coro_http_router router;
+  bool notified = false;
+  {
+    auto conn = std::make_shared<coro_http_connection>(
+        &executor, asio::ip::tcp::socket(context), router);
+    conn->set_quit_callback(
+        [&](uint64_t) {
+          notified = true;
+        },
+        1);
+  }
+  context.poll();
+  CHECK_FALSE(notified);
+}
+
+TEST_CASE("destroy server after explicit stop with external context") {
+  asio::io_context context;
+  auto work = asio::make_work_guard(context);
+  std::thread runner([&] {
+    context.run();
+  });
+
+  {
+    coro_http_server server(context, 0, "127.0.0.1");
+    server.set_cache_refresh_interval(1h);
+    auto started = server.async_start();
+    CHECK(!server.get_errc());
+    server.stop();
+    started.wait();
+    CHECK(started.value() == asio::error::operation_aborted);
+    // The destructor calls stop() again without an owned pool.
+  }
+
+  bool ran = false;
+  asio::post(context, [&] {
+    ran = true;
+  });
+  work.reset();
+  runner.join();
+  CHECK(ran);
+}
+
+TEST_CASE("destroy never started server with cache refresh enabled") {
+  for (int iteration = 0; iteration < 5; ++iteration) {
+    coro_http_server server(1, static_cast<unsigned short>(0),
+                            std::string("127.0.0.1"), false);
+    server.set_cache_refresh_interval(std::chrono::seconds(5));
+    server.set_timeout_duration(1s);
+    // never calls async_start or sync_start
+  }
+}
+
+TEST_SUITE_END();
 
 TEST_CASE("test websocket with different message size") {
   cinatra::coro_http_server server(1, 9008);

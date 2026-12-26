@@ -60,7 +60,9 @@ class coro_http_connection
     buffers_.reserve(3);
   }
 
-  ~coro_http_connection() { close(); }
+  // close() needs shared_from_this(). Let the socket release its handle
+  // when the last owner drops a connection that was never explicitly closed.
+  ~coro_http_connection() = default;
 
 #ifdef CINATRA_ENABLE_SSL
   static std::shared_ptr<asio::ssl::context> make_ssl_context(
