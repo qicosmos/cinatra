@@ -1744,6 +1744,68 @@ TEST_CASE("destroy server with queued check timer completion") {
   }
 }
 
+TEST_CASE("queued connection quit after external server destruction") {
+  asio::io_context context(1);
+  auto server = std::make_unique<coro_http_server>(context, 0, "127.0.0.1");
+  std::shared_ptr<coro_http_connection> conn;
+  server->set_http_handler<GET>(
+      "/", [&](coro_http_request &req, coro_http_response &resp) {
+        conn = req.get_conn()->shared_from_this();
+        resp.set_status_and_content(status_type::ok, "ok");
+      });
+
+  auto started = server->async_start();
+  REQUIRE(!server->get_errc());
+  // Pause the only runner when accept finishes, before it can dispatch
+  // the close(false) queued by stop().
+  auto stopped = std::move(started).thenValue([&](std::error_code ec) {
+    context.stop();
+    return ec;
+  });
+  std::thread runner([&] {
+    context.run();
+  });
+  coro_http_client client;
+  auto result =
+      client.get("http://127.0.0.1:" + std::to_string(server->port()) + "/");
+  server->stop();
+  runner.join();
+  CHECK(result.status == 200);
+  CHECK(stopped.value() == asio::error::operation_aborted);
+  CHECK(server->connection_count() == 0);
+  REQUIRE(conn);
+  REQUIRE_FALSE(conn->has_closed());
+
+  // Queue a close that does invoke the quit callback, then release the
+  // server and our last connection reference before dispatching it.
+  std::weak_ptr<coro_http_connection> pending = conn;
+  conn->close();
+  conn.reset();
+  server.reset();
+  CHECK_FALSE(pending.expired());
+  context.restart();
+  context.run();
+  CHECK(pending.expired());
+}
+
+TEST_CASE("destroy connection without explicit close") {
+  asio::io_context context;
+  coro_io::ExecutorWrapper<> executor(context.get_executor());
+  coro_http_router router;
+  bool notified = false;
+  {
+    auto conn = std::make_shared<coro_http_connection>(
+        &executor, asio::ip::tcp::socket(context), router);
+    conn->set_quit_callback(
+        [&](uint64_t) {
+          notified = true;
+        },
+        1);
+  }
+  context.poll();
+  CHECK_FALSE(notified);
+}
+
 TEST_CASE("destroy server after explicit stop with external context") {
   asio::io_context context;
   auto work = asio::make_work_guard(context);

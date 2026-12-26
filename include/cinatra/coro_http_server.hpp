@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__DragonFly__)
 #include <sys/socket.h>
@@ -41,6 +42,12 @@ class coro_http_server {
   struct stop_state {
     std::mutex mtx;
     std::atomic<bool> stopped{false};
+  };
+
+  struct connection_registry {
+    std::mutex mtx;
+    std::unordered_map<uint64_t, std::shared_ptr<coro_http_connection>>
+        connections;
   };
 
  public:
@@ -188,11 +195,11 @@ class coro_http_server {
 
     // close current connections.
     {
-      std::scoped_lock lock(conn_mtx_);
-      for (auto &conn : connections_) {
+      std::scoped_lock lock(registry_->mtx);
+      for (auto &conn : registry_->connections) {
         conn.second->close(false);
       }
-      connections_.clear();
+      registry_->connections.clear();
     }
 
     if (out_ctx_ == nullptr) {
@@ -682,8 +689,8 @@ class coro_http_server {
   }
 
   size_t connection_count() {
-    std::scoped_lock lock(conn_mtx_);
-    return connections_.size();
+    std::scoped_lock lock(registry_->mtx);
+    return registry_->connections.size();
   }
 
   std::string_view address() { return address_; }
@@ -865,21 +872,20 @@ class coro_http_server {
       }
 #endif
 
+      // A queued close can outlive the server on an external io_context.
+      // The registry owns the connection, so keep the back reference weak.
       conn->set_quit_callback(
-          [this, state = stop_state_](const uint64_t &id) {
-            std::scoped_lock lock(state->mtx);
-            if (state->stopped) {
-              return;
+          [weak = std::weak_ptr(registry_)](const uint64_t &id) {
+            if (auto registry = weak.lock()) {
+              std::scoped_lock lock(registry->mtx);
+              registry->connections.erase(id);
             }
-            std::scoped_lock conn_lock(conn_mtx_);
-            if (!connections_.empty())
-              connections_.erase(id);
           },
           conn_id);
 
       {
-        std::scoped_lock lock(conn_mtx_);
-        connections_.emplace(conn_id, conn);
+        std::scoped_lock lock(registry_->mtx);
+        registry_->connections.emplace(conn_id, conn);
       }
 
       start_one(conn).via(conn->get_executor()).detach();
@@ -1005,21 +1011,15 @@ class coro_http_server {
 
   void check_timeout() {
     auto cur_time = std::chrono::system_clock::now();
-
-    std::unordered_map<uint64_t, std::shared_ptr<coro_http_connection>> conns;
-
-    {
-      std::scoped_lock lock(conn_mtx_);
-      for (auto it = connections_.begin();
-           it != connections_.end();)  // no "++"!
-      {
-        if (cur_time - it->second->get_last_rwtime() > timeout_duration_) {
-          it->second->close(false);
-          connections_.erase(it++);
-        }
-        else {
-          ++it;
-        }
+    std::scoped_lock lock(registry_->mtx);
+    auto &connections = registry_->connections;
+    for (auto it = connections.begin(); it != connections.end();) {
+      if (cur_time - it->second->get_last_rwtime() > timeout_duration_) {
+        it->second->close(false);
+        it = connections.erase(it);
+      }
+      else {
+        ++it;
       }
     }
   }
@@ -1267,9 +1267,8 @@ class coro_http_server {
   bool no_delay_ = true;
 
   std::atomic<uint64_t> conn_id_{0};
-  std::unordered_map<uint64_t, std::shared_ptr<coro_http_connection>>
-      connections_;
-  std::mutex conn_mtx_;
+  std::shared_ptr<connection_registry> registry_ =
+      std::make_shared<connection_registry>();
   std::chrono::steady_clock::duration check_duration_ =
       std::chrono::seconds(15);
   std::chrono::steady_clock::duration timeout_duration_{};
