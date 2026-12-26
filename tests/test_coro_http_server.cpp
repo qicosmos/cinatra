@@ -1209,6 +1209,7 @@ TEST_CASE("use out context") {
   }
 
   server.stop();
+  CHECK(server.connection_count() == 0);
 
   work.reset();
   thd.join();
@@ -1741,6 +1742,33 @@ TEST_CASE("destroy server with queued check timer completion") {
     ioc.stop();
     runner.join();
   }
+}
+
+TEST_CASE("destroy server after explicit stop with external context") {
+  asio::io_context context;
+  auto work = asio::make_work_guard(context);
+  std::thread runner([&] {
+    context.run();
+  });
+
+  {
+    coro_http_server server(context, 0, "127.0.0.1");
+    server.set_cache_refresh_interval(1h);
+    auto started = server.async_start();
+    CHECK(!server.get_errc());
+    server.stop();
+    started.wait();
+    CHECK(started.value() == asio::error::operation_aborted);
+    // The destructor calls stop() again with out_ctx_ cleared and no pool.
+  }
+
+  bool ran = false;
+  asio::post(context, [&] {
+    ran = true;
+  });
+  work.reset();
+  runner.join();
+  CHECK(ran);
 }
 
 TEST_CASE("destroy never started server with cache refresh enabled") {

@@ -164,11 +164,10 @@ class coro_http_server {
     }
 
     if (out_ctx_ == nullptr && !thd_.joinable()) {
-      // The pool was never started (or has already been stopped). Drain it
-      // here while the server is still alive: the cache refresh coroutine
-      // resumes on its cancelled timer wait and would otherwise run during
-      // ~io_context_pool, after the server members are gone.
-      if (cache_refresh_done_.valid()) {
+      // An earlier stop() clears out_ctx_ even for a server without a pool.
+      // Drain an owned, never-started pool here so the cancelled cache
+      // refresh coroutine resumes before the server members are destroyed.
+      if (pool_ && cache_refresh_done_.valid()) {
         cache_refresh_timer_.cancel();
         pool_->stop();
         cache_refresh_done_.wait();
