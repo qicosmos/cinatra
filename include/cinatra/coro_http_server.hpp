@@ -11,6 +11,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__DragonFly__)
 #include <sys/socket.h>
@@ -71,19 +72,23 @@ class coro_http_server {
   using file_cache_type = std::unordered_map<std::string, std::string>;
   using file_cache_ptr = std::shared_ptr<file_cache_type>;
 
-  // Shared with the check-timer handler so it can observe stop() without
-  // touching the server: with an external io_context the server may be
-  // destroyed while a successful timer completion is still queued. The mutex
-  // also makes stop() wait for an in-flight handler before it returns.
+  // Completions may run after destruction on a caller-owned executor. Hold
+  // mtx from the stopped check through the last access to the server so
+  // stop() can safely leave cancelled callbacks on an external context.
   struct stop_state {
     std::mutex mtx;
-    std::atomic<bool> stopped{false};
+    bool stopped = false;
   };
 
   struct connection_registry {
     std::mutex mtx;
     std::unordered_map<uint64_t, std::shared_ptr<coro_http_connection>>
         connections;
+  };
+
+  struct connection_resources {
+    coro_http_router router;
+    std::unique_ptr<coro_io::ExecutorWrapper<>> external_executor;
   };
 
  public:
@@ -164,23 +169,44 @@ class coro_http_server {
 
   // only call once, not thread safe.
   async_simple::Future<std::error_code> async_start() {
-    errc_ = listen();
-
     auto promise = std::make_shared<async_simple::Promise<std::error_code>>();
     auto future = promise->getFuture();
-
-    if (!errc_) {
-      if (out_ctx_ == nullptr) {
-        thd_ = std::thread([this] {
-          pool_->run();
-        });
+    {
+      std::scoped_lock lock(stop_state_->mtx);
+      if (stop_state_->stopped) {
+        errc_ = asio::error::operation_aborted;
+        promise->setValue(errc_);
+        return future;
       }
+    }
+
+    errc_ = listen();
+    if (errc_) {
+      promise->setValue(errc_);
+    }
+    else if (out_ctx_) {
+      resources_->external_executor =
+          std::make_unique<coro_io::ExecutorWrapper<>>(
+              out_ctx_->get_executor());
+      external_accept_done_ = std::move(promise);
+      try {
+        accept_external();
+      } catch (...) {
+        auto done = std::move(external_accept_done_);
+        done->setValue(fail_external_accept());
+      }
+    }
+    else {
+      thd_ = std::thread([this] {
+        pool_->run();
+      });
 
       // Prearm several accepts on an owned, plaintext listener so a
       // readiness event can dispatch more than one new connection.
-      bool prearm_accepts = out_ctx_ == nullptr;
 #ifdef CINATRA_ENABLE_SSL
-      prearm_accepts = prearm_accepts && !use_ssl_;
+      const bool prearm_accepts = !use_ssl_;
+#else
+      constexpr bool prearm_accepts = true;
 #endif
       const size_t accept_depth = prearm_accepts ? 8 : 1;
       accept_pending_ = acceptors_.size() * accept_depth;
@@ -211,63 +237,54 @@ class coro_http_server {
         }
       }
     }
-    else {
-      promise->setValue(errc_);
-    }
-
     return future;
   }
 
-  // only call once, not thread safe.
+  // Sequential calls are idempotent. Do not call concurrently or from a
+  // worker of the server's own pool, which must be joined before returning.
   void stop() {
     {
       std::scoped_lock lock(stop_state_->mtx);
+      if (stop_state_->stopped) {
+        return;
+      }
       stop_state_->stopped = true;
       check_timer_.cancel();
+      cache_refresh_timer_.cancel();
     }
 
-    if (out_ctx_ == nullptr && !thd_.joinable()) {
-      // An earlier stop() clears out_ctx_ even for a server without a pool.
-      // Drain an owned, never-started pool here so the cancelled cache
-      // refresh coroutine resumes before the server members are destroyed.
-      if (pool_ && cache_refresh_done_.valid()) {
-        cache_refresh_timer_.cancel();
-        pool_->stop();
-        cache_refresh_done_.wait();
+    if (out_ctx_) {
+      // The caller may be the only thread running this context. A cancelled
+      // accept will see stopped before touching the server.
+      for (auto &acceptor : acceptors_) {
+        asio::error_code ec;
+        acceptor->close(ec);
       }
-      return;
-    }
-
-    // Wake up the sleeping cache refresh coroutine so it can exit cleanly.
-    cache_refresh_timer_.cancel();
-    // Wait for the coroutine to fully exit before stopping the pool.
-    // Must happen here while the pool is still running: the coroutine may
-    // need the pool executor to resume after a coro_io::post completes.
-    if (cache_refresh_done_.valid()) {
-      cache_refresh_done_.wait();
-    }
-
-    close_acceptor();
-
-    // close current connections.
-    {
-      std::scoped_lock lock(registry_->mtx);
-      for (auto &conn : registry_->connections) {
-        conn.second->close(false);
-      }
-      registry_->connections.clear();
-    }
-
-    if (out_ctx_ == nullptr) {
-      CINATRA_LOG_INFO << "wait for server's thread-pool finish all work.";
-      pool_->stop();
-
-      CINATRA_LOG_INFO << "server's thread-pool finished.";
-      thd_.join();
-      CINATRA_LOG_INFO << "stop coro_http_server ok";
     }
     else {
-      out_ctx_ = nullptr;
+      close_acceptor();
+    }
+
+    decltype(registry_->connections) connections;
+    {
+      std::scoped_lock lock(registry_->mtx);
+      connections.swap(registry_->connections);
+    }
+    for (auto &entry : connections) {
+      entry.second->close(false);
+    }
+    connections.clear();
+
+    if (pool_) {
+      pool_->stop();
+      if (thd_.joinable()) {
+        thd_.join();
+      }
+    }
+    else if (auto done = std::move(external_accept_done_)) {
+      // A continuation may destroy the server. Complete outside all locks
+      // and do not access members afterwards.
+      done->setValue(std::error_code{asio::error::operation_aborted});
     }
   }
 
@@ -278,13 +295,13 @@ class coro_http_server {
   void set_http_handler(std::string key, Func handler, Aspects &&...asps) {
     static_assert(sizeof...(method) >= 1, "must set http_method");
     if constexpr (sizeof...(method) == 1) {
-      (router_.set_http_handler<method>(std::move(key), std::move(handler),
-                                        std::forward<Aspects>(asps)...),
+      (resources_->router.set_http_handler<method>(
+           std::move(key), std::move(handler), std::forward<Aspects>(asps)...),
        ...);
     }
     else {
-      (router_.set_http_handler<method>(key, handler,
-                                        std::forward<Aspects>(asps)...),
+      (resources_->router.set_http_handler<method>(
+           key, handler, std::forward<Aspects>(asps)...),
        ...);
     }
   }
@@ -413,34 +430,10 @@ class coro_http_server {
   }
 
   void set_max_size_of_cache_files(size_t max_size = 3 * 1024 * 1024) {
-    std::error_code ec;
-    auto new_cache =
-        std::make_shared<std::unordered_map<std::string, std::string>>();
-    for (const auto &file :
-         std::filesystem::recursive_directory_iterator(static_dir_, ec)) {
-      if (ec) {
-        continue;
-      }
-
-      if (!file.is_directory()) {
-        size_t filesize = fs::file_size(file, ec);
-        if (ec || filesize > max_size) {
-          continue;
-        }
-
-        std::ifstream ifs(file.path(), std::ios::binary);
-        if (ifs.is_open()) {
-          std::string content;
-          detail::resize(content, filesize);
-          ifs.read(content.data(), content.size());
-          new_cache->emplace(file.path().string(), std::move(content));
-        }
-      }
-    }
-    store_file_cache(std::move(new_cache));
+    store_file_cache(read_cache_files(static_dir_, max_size));
   }
 
-  const coro_http_router &get_router() const { return router_; }
+  const coro_http_router &get_router() const { return resources_->router; }
 
   void set_file_resp_format_type(file_resp_format_type type) {
     format_type_ = type;
@@ -459,12 +452,13 @@ class coro_http_server {
   void set_cache_refresh_interval(
       std::chrono::steady_clock::duration interval = std::chrono::seconds(3),
       size_t max_file_size = 3 * 1024 * 1024) {
+    std::scoped_lock lock(stop_state_->mtx);
+    if (stop_state_->stopped) {
+      return;
+    }
     cache_refresh_interval_ = interval;
     max_cache_file_size_ = max_file_size;
-    cache_refresh_stopped_ = std::promise<void>{};
-    cache_refresh_done_ = cache_refresh_stopped_.get_future();
-    cache_refresh_loop().start([](auto &&) {
-    });
+    start_cache_refresh();
   }
 
 #ifdef INJECT_FOR_HTTP_SEVER_TEST
@@ -476,6 +470,12 @@ class coro_http_server {
 
   void set_accept_exception(accept_failure_mode mode) {
     accept_failure_ = mode;
+  }
+
+  void defer_check_timer_completion() { defer_check_timer_ = true; }
+
+  void set_cache_worker_for_test(asio::io_context &worker) {
+    cache_worker_ = &worker;
   }
 
 #endif
@@ -752,6 +752,10 @@ class coro_http_server {
 
   void set_timeout_duration(
       std::chrono::steady_clock::duration timeout_duration) {
+    std::scoped_lock lock(stop_state_->mtx);
+    if (stop_state_->stopped) {
+      return;
+    }
     if (timeout_duration > std::chrono::steady_clock::duration::zero()) {
       need_check_ = true;
       timeout_duration_ = timeout_duration;
@@ -771,7 +775,7 @@ class coro_http_server {
       std::function<void(coro_http_request &, coro_http_response &,
                          std::string_view)>
           handler) {
-    router_.set_error_handler(std::move(handler));
+    resources_->router.set_error_handler(std::move(handler));
   }
 
   size_t connection_count() {
@@ -891,6 +895,48 @@ class coro_http_server {
     return {};
   }
 
+  std::error_code fail_external_accept() {
+    asio::error_code ignored;
+    acceptors_.front()->close(ignored);
+    errc_ = std::make_error_code(std::errc::io_error);
+    return errc_;
+  }
+
+  // An external context may have only one runner, and stop() can be called
+  // by that runner. A pending accept must not require a synchronous wait.
+  void accept_external() {
+#ifdef INJECT_FOR_HTTP_SEVER_TEST
+    if (accept_failure_ != accept_failure_mode::none) {
+      throw std::runtime_error("injected accept failure");
+    }
+#endif
+    acceptors_.front()->async_accept(
+        [this, state = stop_state_](std::error_code ec,
+                                    asio::ip::tcp::socket socket) {
+          std::unique_lock lock(state->mtx);
+          if (state->stopped) {
+            return;
+          }
+          try {
+            if (!ec) {
+              start_connection(resources_->external_executor.get(),
+                               std::move(socket));
+            }
+            if (ec != asio::error::operation_aborted &&
+                ec != asio::error::bad_descriptor) {
+              accept_external();
+              return;
+            }
+          } catch (...) {
+            ec = fail_external_accept();
+          }
+
+          auto done = std::move(external_accept_done_);
+          lock.unlock();
+          done->setValue(ec);
+        });
+  }
+
   async_simple::coro::Lazy<std::error_code> accept(
       asio::ip::tcp::acceptor &acceptor,
       coro_io::ExecutorWrapper<> *fixed_executor, bool prearmed) {
@@ -902,18 +948,7 @@ class coro_http_server {
           acceptor.get_executor());
     }
     for (;;) {
-      coro_io::ExecutorWrapper<> *executor = fixed_executor;
-      if (executor == nullptr && out_ctx_ == nullptr) {
-        executor = pool_->get_executor();
-      }
-      else if (executor == nullptr) {
-        if (!out_executor_) {
-          out_executor_ = std::make_unique<coro_io::ExecutorWrapper<>>(
-              out_ctx_->get_executor());
-        }
-        executor = out_executor_.get();
-      }
-
+      auto *executor = fixed_executor ? fixed_executor : pool_->get_executor();
       asio::ip::tcp::socket socket(executor->get_asio_executor());
 #ifdef INJECT_FOR_HTTP_SEVER_TEST
       if (accept_failure_ == accept_failure_mode::all ||
@@ -932,74 +967,82 @@ class coro_http_server {
         continue;
       }
 
-      uint64_t conn_id = conn_id_.fetch_add(1, std::memory_order_relaxed) + 1;
-      CINATRA_LOG_DEBUG << "new connection comming, id: " << conn_id;
-      auto conn = std::make_shared<coro_http_connection>(
-          executor, std::move(socket), router_, default_response_headers_);
-      if (server_header_ != default_response_headers_) {
-        conn->set_server_header(server_header_);
-      }
-      if (no_delay_) {
-        conn->tcp_socket().set_option(asio::ip::tcp::no_delay(true));
-      }
-      conn->set_max_http_body_size(max_http_body_len_);
-      conn->set_max_http_header_size(max_http_header_size_);
-      if (need_shrink_every_time_) {
-        conn->set_shrink_to_fit(true);
-      }
-      if (need_check_) {
-        conn->set_check_timeout(true);
-      }
-      if (default_handler_) {
-        conn->set_default_handler(default_handler_);
-      }
-
-#ifdef INJECT_FOR_HTTP_SEVER_TEST
-      if (write_failed_forever_) {
-        conn->set_write_failed_forever(write_failed_forever_);
-      }
-      if (read_failed_forever_) {
-        conn->set_read_failed_forever(read_failed_forever_);
-      }
-#endif
-
-#ifdef CINATRA_ENABLE_SSL
-      if (use_ssl_) {
-        conn->init_ssl(ssl_ctx_);
-      }
-#endif
-
-      // A queued close can outlive the server on an external io_context.
-      // The registry owns the connection, so keep the back reference weak.
-      conn->set_quit_callback(
-          [weak = std::weak_ptr(registry_)](const uint64_t &id) {
-            if (auto registry = weak.lock()) {
-              std::scoped_lock lock(registry->mtx);
-              registry->connections.erase(id);
-            }
-          },
-          conn_id);
-
-      {
-        std::scoped_lock lock(registry_->mtx);
-        registry_->connections.emplace(conn_id, conn);
-      }
-
-      start_one(conn).via(conn->get_executor()).detach();
+      start_connection(executor, std::move(socket));
     }
   }
 
-  async_simple::coro::Lazy<void> start_one(
-      std::shared_ptr<coro_http_connection> conn) noexcept {
-    // A handler awaiting off-thread work must keep the socket executor running.
+  void start_connection(coro_io::ExecutorWrapper<> *executor,
+                        asio::ip::tcp::socket &&socket) {
+    uint64_t conn_id = conn_id_.fetch_add(1, std::memory_order_relaxed) + 1;
+    CINATRA_LOG_DEBUG << "new connection comming, id: " << conn_id;
+    auto conn = std::make_shared<coro_http_connection>(
+        executor, std::move(socket), resources_->router,
+        default_response_headers_);
+    if (server_header_ != default_response_headers_) {
+      conn->set_server_header(server_header_);
+    }
+    if (no_delay_) {
+      conn->tcp_socket().set_option(asio::ip::tcp::no_delay(true));
+    }
+    conn->set_max_http_body_size(max_http_body_len_);
+    conn->set_max_http_header_size(max_http_header_size_);
+    if (need_shrink_every_time_) {
+      conn->set_shrink_to_fit(true);
+    }
+    if (need_check_) {
+      conn->set_check_timeout(true);
+    }
+    if (default_handler_) {
+      conn->set_default_handler(default_handler_);
+    }
+
+#ifdef INJECT_FOR_HTTP_SEVER_TEST
+    if (write_failed_forever_) {
+      conn->set_write_failed_forever(write_failed_forever_);
+    }
+    if (read_failed_forever_) {
+      conn->set_read_failed_forever(read_failed_forever_);
+    }
+#endif
+
+#ifdef CINATRA_ENABLE_SSL
+    if (use_ssl_) {
+      conn->init_ssl(ssl_ctx_);
+    }
+#endif
+
+    // A queued close can outlive the server on an external io_context.
+    // The registry owns the connection, so keep the back reference weak.
+    conn->set_quit_callback(
+        [weak = std::weak_ptr(registry_)](const uint64_t &id) {
+          if (auto registry = weak.lock()) {
+            std::scoped_lock lock(registry->mtx);
+            registry->connections.erase(id);
+          }
+        },
+        conn_id);
+
+    {
+      std::scoped_lock lock(registry_->mtx);
+      registry_->connections.emplace(conn_id, conn);
+    }
+
+    start_one(conn, out_ctx_ ? resources_ : nullptr).via(executor).detach();
+  }
+
+  // External handlers can finish after the server. Retain their router and
+  // executor until the connection coroutine has returned.
+  static async_simple::coro::Lazy<void> start_one(
+      std::shared_ptr<coro_http_connection> conn,
+      [[maybe_unused]] std::shared_ptr<connection_resources>
+          keep_alive) noexcept {
     auto work = asio::make_work_guard(conn->tcp_socket().get_executor());
     co_await conn->start();
   }
 
   void close_acceptors_async() {
     for (auto &acceptor : acceptors_) {
-      // Keep the listener alive until the queued close runs: the server may
-      // be destroyed before an external io_context dispatches it.
+      // Keep the listener alive until the queued close runs.
       asio::dispatch(acceptor->get_executor(), [acceptor]() {
         asio::error_code ec;
         acceptor->cancel(ec);
@@ -1017,81 +1060,91 @@ class coro_http_server {
     acceptor_close_waiter_.get_future().wait();
   }
 
-  // Coroutine-based cache refresh loop.
-  //
-  // Sleep is done via period_timer::async_await() so stop() can wake it up
-  // immediately by cancelling the timer. File reads are offloaded to the
-  // global block executor via coro_io::post (non-blocking for the event loop),
-  // with all data captured by value so 'this' is never accessed from that
-  // thread. After the loop exits, the promise is fulfilled so stop() can
-  // safely proceed to pool_->stop() without a use-after-free.
-  async_simple::coro::Lazy<void> cache_refresh_loop() {
-    while (true) {
-      cache_refresh_timer_.expires_after(cache_refresh_interval_);
-      bool timer_ok = co_await cache_refresh_timer_.async_await();
-      if (!timer_ok || stop_state_->stopped) {
-        break;
-      }
-
-      std::error_code mtime_ec;
-      auto dir_mtime = fs::last_write_time(static_dir_, mtime_ec);
-      if (mtime_ec || dir_mtime == last_dir_mtime_) {
+  static file_cache_ptr read_cache_files(const std::string &dir,
+                                         size_t max_size) {
+    std::error_code ec;
+    auto new_cache = std::make_shared<file_cache_type>();
+    for (const auto &file :
+         std::filesystem::recursive_directory_iterator(dir, ec)) {
+      if (ec) {
         continue;
       }
-      last_dir_mtime_ = dir_mtime;
 
-      // static_dir is a snapshot of static_dir_ on this coroutine's frame.
-      // Captured by reference so the lambda closure holds only a pointer —
-      // avoids GCC 11 coroutine-parameter SSO bitcopy bug where _M_p is
-      // copied but not updated to the new frame location, causing ASAN
-      // "attempting free on address which was not malloc()-ed" on destruction.
-      // The frame stays alive for the entire co_await suspension, so the
-      // reference is valid when the block executor reads it.
-      std::string static_dir = static_dir_;
-      size_t max_size = max_cache_file_size_;
-      auto result = co_await coro_io::post([&static_dir, max_size]() {
-        using FileMap = std::unordered_map<std::string, std::string>;
-        auto new_cache = std::make_shared<FileMap>();
-        std::error_code iter_ec;
-        for (const auto &file :
-             fs::recursive_directory_iterator(static_dir, iter_ec)) {
-          if (iter_ec || file.is_directory()) {
-            continue;
-          }
-          size_t filesize = fs::file_size(file, iter_ec);
-          if (iter_ec || filesize > max_size) {
-            continue;
-          }
-          std::ifstream ifs(file.path(), std::ios::binary);
-          if (ifs.is_open()) {
-            std::string content(filesize, '\0');
-            ifs.read(content.data(), content.size());
-            new_cache->emplace(file.path().string(), std::move(content));
-          }
+      if (!file.is_directory()) {
+        size_t filesize = fs::file_size(file, ec);
+        if (ec || filesize > max_size) {
+          continue;
         }
-        return new_cache;
-      });
 
-      // Re-check stop flag: stop() may have been called while we were
-      // doing file reads on the block executor.
-      if (stop_state_->stopped) {
-        break;
-      }
-
-      if (!result.hasError()) {
-        store_file_cache(result.value());
+        std::ifstream ifs(file.path(), std::ios::binary);
+        if (ifs.is_open()) {
+          std::string content;
+          detail::resize(content, filesize);
+          ifs.read(content.data(), content.size());
+          new_cache->emplace(file.path().string(), std::move(content));
+        }
       }
     }
+    return new_cache;
+  }
 
-    // Signal stop() that this coroutine has fully exited and will no
-    // longer access any member of 'this'.
-    cache_refresh_stopped_.set_value();
+  // Called with stop_state_->mtx held. Reconfiguration invalidates both
+  // a queued timer completion and an outstanding directory scan.
+  void start_cache_refresh() {
+    cache_refresh_timer_.expires_after(cache_refresh_interval_);
+    cache_refresh_timer_.async_wait(
+        [this, state = stop_state_,
+         generation = ++cache_refresh_generation_](std::error_code ec) {
+          if (ec) {
+            return;
+          }
+          std::scoped_lock lock(state->mtx);
+          if (state->stopped || generation != cache_refresh_generation_) {
+            return;
+          }
+
+          scan_cache_directory(generation);
+        });
+  }
+
+  // A slow scan must not block stop() or retain the server. Only publish
+  // its result and rearm while the same timer is still active.
+  void scan_cache_directory(uint64_t generation) {
+    auto scan = [this, state = stop_state_, generation, dir = static_dir_,
+                 previous = last_dir_mtime_, max_size = max_cache_file_size_] {
+      std::error_code ec;
+      auto mtime = fs::last_write_time(dir, ec);
+      file_cache_ptr cache;
+      if (!ec && mtime != previous) {
+        try {
+          cache = read_cache_files(dir, max_size);
+        } catch (const std::exception &e) {
+          CINATRA_LOG_WARNING << "cache refresh failed: " << e.what();
+        }
+      }
+      std::scoped_lock lock(state->mtx);
+      if (state->stopped || generation != cache_refresh_generation_) {
+        return;
+      }
+      if (cache) {
+        last_dir_mtime_ = mtime;
+        store_file_cache(std::move(cache));
+      }
+      start_cache_refresh();
+    };
+#ifdef INJECT_FOR_HTTP_SEVER_TEST
+    if (cache_worker_) {
+      asio::post(*cache_worker_, std::move(scan));
+      return;
+    }
+#endif
+    asio::post(coro_io::get_global_block_executor()->get_asio_executor(),
+               std::move(scan));
   }
 
   void start_check_timer() {
     check_timer_.expires_after(check_duration_);
-    auto state = stop_state_;
-    check_timer_.async_wait([this, state](auto ec) {
+    auto handler = [this, state = stop_state_](std::error_code ec) {
       if (ec) {
         return;
       }
@@ -1103,21 +1156,39 @@ class coro_http_server {
 
       check_timeout();
       start_check_timer();
-    });
+    };
+#ifdef INJECT_FOR_HTTP_SEVER_TEST
+    if (defer_check_timer_) {
+      check_timer_.async_wait(
+          [ex = check_timer_.get_executor(), handler](std::error_code ec) {
+            asio::post(ex, [handler, ec] {
+              handler(ec);
+            });
+          });
+      return;
+    }
+#endif
+    check_timer_.async_wait(std::move(handler));
   }
 
   void check_timeout() {
     auto cur_time = std::chrono::system_clock::now();
-    std::scoped_lock lock(registry_->mtx);
-    auto &connections = registry_->connections;
-    for (auto it = connections.begin(); it != connections.end();) {
-      if (cur_time - it->second->get_last_rwtime() > timeout_duration_) {
-        it->second->close(false);
-        it = connections.erase(it);
+    std::vector<std::shared_ptr<coro_http_connection>> expired;
+    {
+      std::scoped_lock lock(registry_->mtx);
+      auto &connections = registry_->connections;
+      for (auto it = connections.begin(); it != connections.end();) {
+        if (cur_time - it->second->get_last_rwtime() > timeout_duration_) {
+          expired.push_back(std::move(it->second));
+          it = connections.erase(it);
+        }
+        else {
+          ++it;
+        }
       }
-      else {
-        ++it;
-      }
+    }
+    for (auto &conn : expired) {
+      conn->close(false);
     }
   }
 
@@ -1367,7 +1438,7 @@ class coro_http_server {
 
   std::unique_ptr<coro_io::io_context_pool> pool_;
   asio::io_context *out_ctx_ = nullptr;
-  std::unique_ptr<coro_io::ExecutorWrapper<>> out_executor_ = nullptr;
+  std::shared_ptr<async_simple::Promise<std::error_code>> external_accept_done_;
   uint16_t port_;
   std::string address_;
   std::error_code errc_ = {};
@@ -1400,13 +1471,12 @@ class coro_http_server {
 #else
   file_cache_ptr file_cache_;
 #endif
-  coro_io::period_timer cache_refresh_timer_;
+  asio::steady_timer cache_refresh_timer_;
   std::chrono::steady_clock::duration cache_refresh_interval_ =
       std::chrono::seconds(5);
   size_t max_cache_file_size_ = 3 * 1024 * 1024;
   fs::file_time_type last_dir_mtime_{};
-  std::promise<void> cache_refresh_stopped_;
-  std::future<void> cache_refresh_done_;
+  uint64_t cache_refresh_generation_ = 0;
   file_resp_format_type format_type_ = file_resp_format_type::range;
   bool precompressed_static_files_ = false;
 #ifdef CINATRA_ENABLE_SSL
@@ -1416,7 +1486,8 @@ class coro_http_server {
   std::string passwd_;
   bool use_ssl_ = false;
 #endif
-  coro_http_router router_;
+  std::shared_ptr<connection_resources> resources_ =
+      std::make_shared<connection_resources>();
   bool need_shrink_every_time_ = false;
   std::function<async_simple::coro::Lazy<void>(coro_http_request &,
                                                coro_http_response &)>
@@ -1427,6 +1498,8 @@ class coro_http_server {
   bool write_failed_forever_ = false;
   bool read_failed_forever_ = false;
   accept_failure_mode accept_failure_ = accept_failure_mode::none;
+  bool defer_check_timer_ = false;
+  asio::io_context *cache_worker_ = nullptr;
 #endif
 };
 
