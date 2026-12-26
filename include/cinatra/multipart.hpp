@@ -6,10 +6,7 @@ namespace cinatra {
 template <typename T>
 class multipart_reader_t {
  public:
-  multipart_reader_t(T *conn)
-      : conn_(conn),
-        head_buf_(conn_->head_buf_),
-        chunked_buf_(conn_->chunked_buf_) {}
+  multipart_reader_t(T *conn) : conn_(conn), head_buf_(conn_->head_buf_) {}
 
   async_simple::coro::Lazy<part_head_t> read_part_head(
       std::string_view boundary) {
@@ -17,9 +14,10 @@ class multipart_reader_t {
       co_return part_head_t{std::make_error_code(std::errc::protocol_error)};
     }
 
+    auto &chunked_buf = get_chunked_buffer();
     if (head_buf_.size() > 0) {
       const char *data_ptr = asio::buffer_cast<const char *>(head_buf_.data());
-      chunked_buf_.sputn(data_ptr, head_buf_.size());
+      chunked_buf.sputn(data_ptr, head_buf_.size());
       head_buf_.consume(head_buf_.size());
     }
 
@@ -39,7 +37,7 @@ class multipart_reader_t {
 
     while (true) {
       if (std::tie(ec, size) =
-              co_await conn_->async_read_until(chunked_buf_, CRCF);
+              co_await conn_->async_read_until(chunked_buf, CRCF);
           ec) {
         result.ec = ec;
         conn_->close();
@@ -47,8 +45,8 @@ class multipart_reader_t {
       }
 
       const char *data_ptr =
-          asio::buffer_cast<const char *>(chunked_buf_.data());
-      chunked_buf_.consume(size);
+          asio::buffer_cast<const char *>(chunked_buf.data());
+      chunked_buf.consume(size);
       if (*data_ptr == '-') {
         continue;
       }
@@ -72,25 +70,26 @@ class multipart_reader_t {
 
   async_simple::coro::Lazy<chunked_result> read_part_body(
       std::string_view boundary) {
+    auto &chunked_buf = get_chunked_buffer();
     chunked_result result{};
     std::error_code ec{};
     size_t size = 0;
 
     if (std::tie(ec, size) =
-            co_await conn_->async_read_until(chunked_buf_, boundary);
+            co_await conn_->async_read_until(chunked_buf, boundary);
         ec) {
       result.ec = ec;
       conn_->close();
       co_return result;
     }
 
-    const char *data_ptr = asio::buffer_cast<const char *>(chunked_buf_.data());
-    chunked_buf_.consume(size);
+    const char *data_ptr = asio::buffer_cast<const char *>(chunked_buf.data());
+    chunked_buf.consume(size);
     result.data = std::string_view{
         data_ptr, size - boundary.size() - 4};  //-- boundary \r\n
 
     if (std::tie(ec, size) =
-            co_await conn_->async_read_until(chunked_buf_, CRCF);
+            co_await conn_->async_read_until(chunked_buf, CRCF);
         ec) {
       result = {};
       result.ec = ec;
@@ -98,7 +97,7 @@ class multipart_reader_t {
       co_return result;
     }
 
-    data_ptr = asio::buffer_cast<const char *>(chunked_buf_.data());
+    data_ptr = asio::buffer_cast<const char *>(chunked_buf.data());
     std::string data{data_ptr, size};
     if (size > 2) {
       constexpr std::string_view complete_flag = "--\r\n";
@@ -110,14 +109,22 @@ class multipart_reader_t {
       }
     }
 
-    chunked_buf_.consume(size);
+    chunked_buf.consume(size);
     co_return result;
   }
 
  private:
+  asio::streambuf &get_chunked_buffer() {
+    if constexpr (requires { conn_->get_chunked_buffer(); }) {
+      return conn_->get_chunked_buffer();
+    }
+    else {
+      return conn_->chunked_buf_;
+    }
+  }
+
   T *conn_;
   asio::streambuf &head_buf_;
-  asio::streambuf &chunked_buf_;
 };
 
 template <typename T>

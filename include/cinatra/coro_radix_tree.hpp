@@ -53,8 +53,8 @@ struct radix_tree_node {
   ~radix_tree_node() {}
 
   std::function<void(coro_http_request &req, coro_http_response &resp)>
-  get_handler(const std::string &method) {
-    if (handler.method == method) {
+  get_handler(std::string_view method) {
+    if (std::string_view(handler.method) == method) {
       return handler.handler;
     }
 
@@ -63,8 +63,8 @@ struct radix_tree_node {
 
   std::function<async_simple::coro::Lazy<void>(coro_http_request &req,
                                                coro_http_response &resp)>
-  get_coro_handler(const std::string &method) {
-    if (coro_handler.method == method) {
+  get_coro_handler(std::string_view method) {
+    if (std::string_view(coro_handler.method) == method) {
       return coro_handler.coro_handler;
     }
     return nullptr;
@@ -111,6 +111,17 @@ struct radix_tree_node {
         high = mid;
     }
     return low;
+  }
+
+ private:
+  friend class radix_tree;
+
+  radix_tree_node *get_child_ptr(char index) {
+    const auto i = static_cast<size_t>(get_index_position(index));
+    if (i == indices.size() || indices[i] != index) {
+      return nullptr;
+    }
+    return children[i].get();
   }
 };
 
@@ -324,9 +335,11 @@ class radix_tree {
     return code;
   }
 
-  parse_result get(const std::string &path, const std::string &method) {
+  // The tree owns the nodes for the duration of each synchronous lookup.
+  // The key and method are borrowed, so callers avoid building temporaries.
+  parse_result get(std::string_view path, std::string_view method) {
     std::unordered_map<std::string, std::string> params;
-    auto root = this->root;
+    auto *root = this->root.get();
 
     int i = 0, n = path.size(), p;
 
@@ -335,19 +348,19 @@ class radix_tree {
         return parse_result();
 
       if (root->indices[0] == type_colon) {
-        root = root->children[0];
+        root = root->children[0].get();
 
         p = find_pos(path, type_slash, i);
         params[root->path] = path.substr(i, p - i);
         i = p;
       }
       else if (root->indices[0] == type_asterisk) {
-        root = root->children[0];
+        root = root->children[0].get();
         params[root->path] = path.substr(i);
         break;
       }
       else {
-        root = root->get_child(path[i]);
+        root = root->get_child_ptr(path[i]);
         if (!root || path.substr(i, root->path.size()) != root->path)
           return parse_result();
         i += root->path.size();
@@ -357,9 +370,9 @@ class radix_tree {
     return parse_result{true, root->get_handler(method), params};
   }
 
-  coro_result get_coro(const std::string &path, const std::string &method) {
+  coro_result get_coro(std::string_view path, std::string_view method) {
     std::unordered_map<std::string, std::string> params;
-    auto root = this->root;
+    auto *root = this->root.get();
 
     int i = 0, n = path.size(), p;
 
@@ -368,19 +381,19 @@ class radix_tree {
         return coro_result();
 
       if (root->indices[0] == type_colon) {
-        root = root->children[0];
+        root = root->children[0].get();
 
         p = find_pos(path, type_slash, i);
         params[root->path] = path.substr(i, p - i);
         i = p;
       }
       else if (root->indices[0] == type_asterisk) {
-        root = root->children[0];
+        root = root->children[0].get();
         params[root->path] = path.substr(i);
         break;
       }
       else {
-        root = root->get_child(path[i]);
+        root = root->get_child_ptr(path[i]);
         if (!root || path.substr(i, root->path.size()) != root->path)
           return coro_result();
         i += root->path.size();
@@ -390,10 +403,88 @@ class radix_tree {
     return coro_result{true, root->get_coro_handler(method), params};
   }
 
+  // In-place variants: clear and refill the caller's map instead of building
+  // and moving a fresh unordered_map on every request.
+  bool get(std::string_view path, std::string_view method,
+           std::unordered_map<std::string, std::string> &params,
+           std::function<void(coro_http_request &req, coro_http_response &resp)>
+               &handler) {
+    params.clear();
+    auto *root = this->root.get();
+
+    int i = 0, n = path.size(), p;
+
+    while (i < n) {
+      if (root->indices.empty())
+        return false;
+
+      if (root->indices[0] == type_colon) {
+        root = root->children[0].get();
+
+        p = find_pos(path, type_slash, i);
+        params.insert_or_assign(root->path, path.substr(i, p - i));
+        i = p;
+      }
+      else if (root->indices[0] == type_asterisk) {
+        root = root->children[0].get();
+        params.insert_or_assign(root->path, path.substr(i));
+        break;
+      }
+      else {
+        root = root->get_child_ptr(path[i]);
+        if (!root || path.substr(i, root->path.size()) != root->path)
+          return false;
+        i += root->path.size();
+      }
+    }
+
+    handler = root->get_handler(method);
+    return true;
+  }
+
+  bool get_coro(
+      std::string_view path, std::string_view method,
+      std::unordered_map<std::string, std::string> &params,
+      std::function<async_simple::coro::Lazy<void>(
+          coro_http_request &req, coro_http_response &resp)> &coro_handler) {
+    params.clear();
+    auto *root = this->root.get();
+
+    int i = 0, n = path.size(), p;
+
+    while (i < n) {
+      if (root->indices.empty())
+        return false;
+
+      if (root->indices[0] == type_colon) {
+        root = root->children[0].get();
+
+        p = find_pos(path, type_slash, i);
+        params.insert_or_assign(root->path, path.substr(i, p - i));
+        i = p;
+      }
+      else if (root->indices[0] == type_asterisk) {
+        root = root->children[0].get();
+        params.insert_or_assign(root->path, path.substr(i));
+        break;
+      }
+      else {
+        root = root->get_child_ptr(path[i]);
+        if (!root || path.substr(i, root->path.size()) != root->path)
+          return false;
+        i += root->path.size();
+      }
+    }
+
+    coro_handler = root->get_coro_handler(method);
+    return true;
+  }
+
  private:
-  int find_pos(const std::string &str, char target, int start) {
+  int find_pos(std::string_view str, char target, int start) {
     auto i = str.find(target, start);
-    return i == -1 ? str.size() : i;
+    return i == std::string_view::npos ? static_cast<int>(str.size())
+                                       : static_cast<int>(i);
   }
 
   std::shared_ptr<radix_tree_node> root;
