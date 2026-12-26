@@ -1740,6 +1740,58 @@ TEST_CASE("check connecton timeout") {
   CHECK(server.connection_count() == 0);
 }
 
+TEST_SUITE_BEGIN("server_shutdown");
+
+TEST_CASE("request_stop from an owned pool HTTP handler") {
+  for (size_t workers : {1, 3}) {
+    for (bool refresh : {false, true}) {
+      CAPTURE(workers);
+      CAPTURE(refresh);
+      std::promise<void> requested;
+      auto returned = requested.get_future();
+      coro_http_server server(workers, 0, "127.0.0.1", false);
+      if (refresh) {
+        server.set_cache_refresh_interval(1h);
+      }
+      server.set_http_handler<GET>(
+          "/", [&](coro_http_request &, coro_http_response &resp) {
+            resp.set_delay(true);
+            server.request_stop();
+            server.request_stop();
+            requested.set_value();
+          });
+
+      auto started = server.async_start();
+      REQUIRE(!server.get_errc());
+      asio::io_context client;
+      asio::ip::tcp::socket peer(client);
+      peer.connect({asio::ip::address_v4::loopback(), server.port()});
+      const std::string request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+      asio::write(peer, asio::buffer(request));
+
+      // The handler and all accept loops must finish without help from
+      // stop(). CTest bounds the entire suite, including the final join.
+      returned.wait();
+      started.wait();
+      CHECK(started.value() == asio::error::operation_aborted);
+      CHECK(server.connection_count() == 0);
+      server.stop();
+      server.stop();
+    }
+  }
+}
+
+TEST_CASE("request_stop before start is idempotent") {
+  coro_http_server server(1, 0, "127.0.0.1", false);
+  server.set_cache_refresh_interval(1h);
+  server.request_stop();
+  server.request_stop();
+  auto started = server.async_start();
+  REQUIRE(started.hasResult());
+  CHECK(started.value() == asio::error::operation_aborted);
+  server.stop();
+}
+
 TEST_CASE("stop on the only external io_context runner") {
   bool listen = false;
   bool refresh = false;
@@ -1977,6 +2029,8 @@ TEST_CASE("destroy never started server with cache refresh enabled") {
     // never calls async_start or sync_start
   }
 }
+
+TEST_SUITE_END();
 
 TEST_CASE("test websocket with different message size") {
   cinatra::coro_http_server server(1, 9008);

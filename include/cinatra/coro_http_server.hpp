@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cerrno>
 #include <filesystem>
 #include <future>
@@ -171,13 +172,12 @@ class coro_http_server {
   async_simple::Future<std::error_code> async_start() {
     auto promise = std::make_shared<async_simple::Promise<std::error_code>>();
     auto future = promise->getFuture();
-    {
-      std::scoped_lock lock(stop_state_->mtx);
-      if (stop_state_->stopped) {
-        errc_ = asio::error::operation_aborted;
-        promise->setValue(errc_);
-        return future;
-      }
+    // Publish all listeners before a concurrent request_stop() closes them.
+    std::scoped_lock lock(stop_state_->mtx);
+    if (stop_state_->stopped) {
+      errc_ = asio::error::operation_aborted;
+      promise->setValue(errc_);
+      return future;
     }
 
     errc_ = listen();
@@ -222,6 +222,9 @@ class coro_http_server {
         if (accept_failed_) {
           errc_ = std::make_error_code(std::errc::io_error);
         }
+        // All successful accepts have registered their sockets. Closing
+        // earlier could miss a connection and leave a pool worker running.
+        close_connections();
         auto ec = errc_ ? errc_ : res.value();
         acceptor_close_waiter_.set_value();
         promise->setValue(ec);
@@ -240,9 +243,10 @@ class coro_http_server {
     return future;
   }
 
-  // Sequential calls are idempotent. Do not call concurrently or from a
-  // worker of the server's own pool, which must be joined before returning.
-  void stop() {
+  // May be called repeatedly from any thread, including an HTTP handler.
+  // Initiate shutdown without waiting for accept completions or joining
+  // workers. The owner must still call stop() or destroy the server.
+  void request_stop() {
     {
       std::scoped_lock lock(stop_state_->mtx);
       if (stop_state_->stopped) {
@@ -253,38 +257,51 @@ class coro_http_server {
       cache_refresh_timer_.cancel();
     }
 
-    if (out_ctx_) {
-      // The caller may be the only thread running this context. A cancelled
-      // accept will see stopped before touching the server.
-      for (auto &acceptor : acceptors_) {
-        asio::error_code ec;
-        acceptor->close(ec);
-      }
-    }
-    else {
-      close_acceptor();
-    }
-
-    decltype(registry_->connections) connections;
-    {
-      std::scoped_lock lock(registry_->mtx);
-      connections.swap(registry_->connections);
-    }
-    for (auto &entry : connections) {
-      entry.second->close(false);
-    }
-    connections.clear();
-
     if (pool_) {
-      pool_->stop();
-      if (thd_.joinable()) {
-        thd_.join();
-      }
+      // The last accept completion closes the connections.
+      close_acceptors_async();
+      return;
     }
-    else if (auto done = std::move(external_accept_done_)) {
+
+    // The caller may be the only runner of the external context. Late
+    // completions check stopped before accessing the server.
+    for (auto &acceptor : acceptors_) {
+      asio::error_code ec;
+      acceptor->close(ec);
+    }
+    close_connections();
+    if (auto done = std::move(external_accept_done_)) {
       // A continuation may destroy the server. Complete outside all locks
       // and do not access members afterwards.
       done->setValue(std::error_code{asio::error::operation_aborted});
+    }
+  }
+
+  // Blocking cleanup by the owner. Sequential calls are idempotent.
+  // Never join or destroy the server on one of its own pool workers.
+  void stop() {
+    if (!pool_) {
+      request_stop();
+      return;
+    }
+
+    for (size_t i = 0; i < pool_->pool_size(); ++i) {
+      if (pool_->get_executor_at(i)
+              ->get_asio_executor()
+              .running_in_this_thread()) {
+        assert(false && "Use request_stop() on a server pool worker");
+        request_stop();
+        return;
+      }
+    }
+
+    request_stop();
+    if (thd_.joinable()) {
+      acceptor_close_waiter_.get_future().wait();
+    }
+    pool_->stop();
+    if (thd_.joinable()) {
+      thd_.join();
     }
   }
 
@@ -1051,13 +1068,15 @@ class coro_http_server {
     }
   }
 
-  void close_acceptor() {
-    if (acceptors_.empty()) {
-      return;
+  void close_connections() {
+    decltype(registry_->connections) connections;
+    {
+      std::scoped_lock lock(registry_->mtx);
+      connections.swap(registry_->connections);
     }
-
-    close_acceptors_async();
-    acceptor_close_waiter_.get_future().wait();
+    for (auto &entry : connections) {
+      entry.second->close(false);
+    }
   }
 
   static file_cache_ptr read_cache_files(const std::string &dir,

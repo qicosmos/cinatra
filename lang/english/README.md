@@ -80,6 +80,14 @@ cmake -DENABLE_SIMD=AARCH64 .. # enable neon instruction set in aarch64
 	}
 ```
 
+### Stopping a server
+
+Call `server.request_stop()` from an HTTP handler to cancel listeners and timers and initiate connection closure. Repeated calls are safe. The call returns without waiting for workers to exit. The current response may not reach the client.
+
+If the server owns its thread pool, call `server.stop()` or destroy the server outside the pool to join the workers. With `sync_start()`, the owner can do this after it returns.
+
+If you supply an external `asio::io_context`, you can call `stop()` directly on its thread. The server leaves that context running. Keep it alive until the associated asynchronous operations finish.
+
 ### Streaming gzip JSON responses
 
 With `CINATRA_ENABLE_GZIP` enabled and zlib linked, pass a synchronous writer to the existing response API:

@@ -31,7 +31,10 @@ if(SKIP_TIME_TEST)
     add_definitions(-DSKIP_TIME_TEST)
 endif()
 
-add_test(NAME ${project_name} COMMAND test_cinatra)
+add_test(NAME ${project_name} COMMAND test_cinatra --test-suite-exclude=server_shutdown)
+# Bound the entire shutdown path, including a blocked destructor or join.
+add_test(NAME test_server_shutdown COMMAND test_cinatra --test-suite=server_shutdown)
+set_tests_properties(test_server_shutdown PROPERTIES TIMEOUT 30)
 
 add_executable(test_http_pipeline test_http_pipeline.cpp main.cpp)
 target_compile_definitions(test_http_pipeline PRIVATE ASYNC_SIMPLE_HAS_NOT_AIO)

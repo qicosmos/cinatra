@@ -99,6 +99,14 @@ cmake -DENABLE_SIMD=AARCH64 .. # arm环境下,启用neon指令集
 
 5行代码就可以实现一个简单http服务器了，用户不需要关注多少细节，直接写业务逻辑就行了。
 
+## 停止服务器
+
+在 HTTP 处理函数中调用 `server.request_stop()` 即可发起停止。它可以重复调用，会取消监听和定时器并发起连接关闭，无需等待工作线程退出。当前请求的响应可能来不及发送。
+
+如果服务器使用自有线程池，请在池外调用 `server.stop()` 或析构服务器，等待工作线程退出。使用 `sync_start()` 时，可在它返回后完成这一步。
+
+如果服务器使用外部 `asio::io_context`，可以在该 context 的线程中直接调用 `stop()`。服务器不会停止调用方的 context。调用方应让 context 存活到关联的异步操作结束。
+
 ## 流式 gzip JSON 响应
 
 启用 `CINATRA_ENABLE_GZIP` 并链接 zlib 后，可以通过原有接口传入同步写入回调：
